@@ -1,0 +1,357 @@
+"""Real Marlin USB-serial G-code driver using pyserial-asyncio.
+
+Serial Protocol Notes (Marlin 2.x):
+- Host sends newline-terminated ASCII G-code lines (`G1 X120 F3000\\n`).
+- Marlin enforces sequential execution via `ok` acknowledgments; host MUST NOT
+  flood the planner/RX ring buffer without receiving `ok`.
+- During blocking operations (`G28`, `M400`, slow moves), Marlin periodically emits
+  `echo:busy: processing` (~every 2 s). The receiver keeps waiting until `ok` or
+  the overall command deadline expires.
+- Fatal conditions emit `Error:<reason>` (sometimes followed by `ok` or halt).
+  `M112` halts Marlin immediately and requires `M999` or USB/hardware reset.
+- Position query `M114` responds with: `X:0.00 Y:0.00 Z:0.00 E:0.00 Count X:0 Y:0 Z:0`.
+  We parse ONLY the segment before `Count` so step counts are not confused with mm/deg.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import suppress
+import re
+import time
+from typing import Any
+
+from backend.core.config import SerialControllerConfig
+from backend.core.logger import SerialLogBuffer
+from backend.drivers.base import (
+    ConnState,
+    ControllerError,
+    Response,
+    SerialController,
+    StreamFactory,
+)
+
+# Match axis:value pairs BEFORE 'Count' in Marlin M114 output
+_M114_PAIR_RE = re.compile(r"\b([XYZABCDE]):\s*(-?\d+(?:\.\d+)?)")
+_M119_LINE_RE = re.compile(r"^\s*([a-zA-Z0-9_]+)\s*:\s*(TRIGGERED|open)\s*$", re.IGNORECASE)
+
+
+def parse_m114(line: str) -> dict[str, float]:
+    """Parse Marlin `M114` response line into physical axis coordinates."""
+    head = line.split("Count", 1)[0]
+    coords: dict[str, float] = {}
+    for axis, val in _M114_PAIR_RE.findall(head):
+        coords[axis.upper()] = float(val)
+    return coords
+
+
+def parse_m119(lines: list[str]) -> dict[str, bool]:
+    """Parse Marlin `M119` endstop report lines into {switch_name: is_triggered}."""
+    result: dict[str, bool] = {}
+    for line in lines:
+        m = _M119_LINE_RE.match(line)
+        if m:
+            result[m.group(1).lower()] = m.group(2).upper() == "TRIGGERED"
+    return result
+
+
+class MarlinController(SerialController):
+    """Asyncio Marlin serial controller with single command queue and auto-reconnect."""
+
+    def __init__(
+        self,
+        cfg: SerialControllerConfig,
+        log_buffer: SerialLogBuffer | None = None,
+        *,
+        name: str = "marlin",
+        stream_factory: StreamFactory | None = None,
+    ) -> None:
+        super().__init__(cfg, log_buffer, name=name, stream_factory=stream_factory)
+        self._moving = False
+        self._held = False
+        self._m112_triggered = False
+
+        self._positions = {"X": 0.0, "Y": 0.0, "Z": 0.0, "E": 0.0}
+        self._endstops: dict[str, bool] = {}
+
+    def is_moving(self) -> bool:
+        return self._moving
+
+    def state_label(self) -> str:
+        if self._m112_triggered:
+            return "M112_HALTED"
+        if self._held:
+            return "HOLD"
+        if self._moving:
+            return "MOVING"
+        return self.status.value
+
+    async def _before_ready(self) -> None:
+        # Drain Marlin startup banner lines briefly without blocking indefinitely
+        await self._drain_banner()
+
+    async def _after_ready(self) -> None:
+        self._m112_triggered = False
+
+    def _on_transport_dropped(self, reason: str) -> None:
+        self._moving = False
+
+    async def _drain_banner(self) -> None:
+        if self._reader is None:
+            return
+        deadline = time.monotonic() + 0.35
+        while time.monotonic() < deadline:
+            try:
+                raw = await asyncio.wait_for(self._reader.readline(), timeout=0.1)
+                if not raw:
+                    break
+                text = raw.decode("utf-8", errors="replace").strip()
+                if text:
+                    self.rx_count += 1
+                    self.last_rx_ts = time.time()
+                    self._log("RX", text)
+            except asyncio.TimeoutError:
+                break
+
+    async def send(self, cmd: str, timeout: float = 5.0) -> Response:
+        if cmd.strip().upper().startswith(("M92", "M201", "M203", "M500", "M502")):
+            self._settings.clear()
+        return await super().send(cmd, timeout=timeout)
+
+    async def _command_worker(self) -> None:
+        """Strictly serialize G-code lines: send one command, wait for `ok` before sending next."""
+        while not self._closing:
+            pending = await self._cmd_queue.get()
+            try:
+                resp = await self._execute_one(pending.cmd, pending.timeout)
+                if not pending.future.done():
+                    pending.future.set_result(resp)
+            except Exception as exc:
+                if not pending.future.done():
+                    pending.future.set_exception(exc)
+            finally:
+                self._cmd_queue.task_done()
+
+    async def _execute_one(self, cmd: str, timeout: float) -> Response:
+        if self._writer is None or self._reader is None or self.status != ConnState.READY:
+            raise ControllerError(f"{self.name} serial transport unavailable")
+
+        t0 = time.monotonic()
+        wire = f"{cmd}\n".encode("ascii", errors="replace")
+        try:
+            self._writer.write(wire)
+            await self._writer.drain()
+            self.tx_count += 1
+            self._log("TX", cmd)
+        except Exception as exc:
+            await self._handle_transport_drop(f"TX error: {exc}")
+            raise ControllerError(f"{self.name} write failed: {exc}") from exc
+
+        lines: list[str] = []
+        deadline = time.monotonic() + max(0.5, timeout)
+        error_text: str | None = None
+
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.error_count += 1
+                self.last_error = f"Timeout waiting for ok on '{cmd}'"
+                self._log("SYS", self.last_error)
+                raise ControllerError(self.last_error)
+
+            try:
+                raw = await asyncio.wait_for(self._reader.readline(), timeout=remaining)
+            except asyncio.TimeoutError:
+                self.error_count += 1
+                self.last_error = f"Timeout waiting for ok on '{cmd}'"
+                self._log("SYS", self.last_error)
+                raise ControllerError(self.last_error)
+            except Exception as exc:
+                await self._handle_transport_drop(f"RX error: {exc}")
+                raise ControllerError(f"{self.name} read failed: {exc}") from exc
+
+            if not raw:
+                await self._handle_transport_drop("EOF from serial port")
+                raise ControllerError(f"{self.name} EOF")
+
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+
+            self.rx_count += 1
+            self.last_rx_ts = time.time()
+            self._log("RX", line)
+
+            # Busy lines mean Marlin is still working (e.g. G28 or M400) — keep waiting
+            if line.lower().startswith("echo:busy"):
+                continue
+
+            if line.lower().startswith("error:") or line.startswith("!!"):
+                error_text = line
+                self.error_count += 1
+                self.last_error = line
+                await self._invoke_cb(self._on_fault, "MARLIN_ERROR", line)
+                lines.append(line)
+                # Some Marlin builds follow Error: with `ok`, others halt; break after brief check
+                if "halted" in line.lower() or "kill" in line.lower():
+                    return Response(
+                        ok=False,
+                        lines=lines,
+                        error=error_text,
+                        raw="\n".join(lines),
+                        latency_ms=(time.monotonic() - t0) * 1000.0,
+                    )
+                continue
+
+            # Parse M114 coordinates opportunistically whenever reported
+            if cmd.upper().startswith("M114") and "X:" in line:
+                parsed = parse_m114(line)
+                if parsed:
+                    self._positions.update(parsed)
+
+            if line == "ok" or line.startswith("ok "):
+                latency = (time.monotonic() - t0) * 1000.0
+                self.last_latency_ms = latency
+                return Response(
+                    ok=(error_text is None),
+                    lines=lines,
+                    error=error_text,
+                    raw="\n".join(lines),
+                    latency_ms=latency,
+                )
+
+            lines.append(line)
+
+    async def _poll_loop(self) -> None:
+        while not self._closing:
+            rate = self.cfg.poll_moving_hz if self._moving else self.cfg.poll_idle_hz
+            interval = 1.0 / max(0.5, rate)
+            # Check for idle transport EOF at 50 ms granularity so unplug triggers fast
+            elapsed = 0.0
+            while elapsed < interval and not self._closing:
+                if self.status == ConnState.READY and self._reader is not None and self._reader.at_eof():
+                    await self._handle_transport_drop("EOF from serial port")
+                    break
+                step = min(0.05, interval - elapsed)
+                await asyncio.sleep(step)
+                elapsed += step
+            if self.status != ConnState.READY or self._held:
+                continue
+            # Never queue M114 behind pending moves or block active queue
+            if not self._cmd_queue.empty():
+                continue
+            with suppress(Exception):
+                await self.send("M114", timeout=2.0)
+
+    async def home(self, axes: list[str] | None = None) -> None:
+        self._moving = True
+        try:
+            cmd = "G28" if not axes else "G28 " + " ".join(a.upper() for a in axes)
+            resp = await self.send(cmd, timeout=45.0)
+            if not resp.ok:
+                raise ControllerError(resp.error or "Marlin G28 failed")
+            await self.send("G90", timeout=3.0)
+            await self.get_position()
+        finally:
+            self._moving = False
+
+    async def move(self, axes: dict[str, float], feed: float) -> None:
+        if not axes:
+            return
+        self._moving = True
+        try:
+            await self.send("G90", timeout=3.0)
+            parts = [f"{k.upper()}{v:.3f}" for k, v in axes.items()]
+            cmd = f"G1 {' '.join(parts)} F{feed:.1f}"
+            resp = await self.send(cmd, timeout=15.0)
+            if not resp.ok:
+                raise ControllerError(resp.error or f"Marlin move failed: {cmd}")
+        finally:
+            pass
+
+    async def wait_idle(self, timeout: float = 30.0) -> None:
+        try:
+            resp = await self.send("M400", timeout=timeout)
+            if not resp.ok:
+                raise ControllerError(resp.error or "Marlin M400 failed")
+            await self.get_position()
+        finally:
+            self._moving = False
+
+    async def get_position(self) -> dict[str, float]:
+        resp = await self.send("M114", timeout=3.0)
+        for line in resp.lines:
+            parsed = parse_m114(line)
+            if parsed:
+                self._positions.update(parsed)
+        return dict(self._positions)
+
+    async def set_output(self, pin: int, value: bool) -> None:
+        if pin < 0:
+            raise ControllerError(f"Cannot command unconfigured TBD pin ({pin}) on Marlin")
+        s_val = 255 if value else 0
+        resp = await self.send(f"M42 P{pin} S{s_val}", timeout=3.0)
+        if not resp.ok:
+            raise ControllerError(resp.error or f"M42 failed on pin {pin}")
+
+    async def set_servo(self, index: int, angle: int) -> None:
+        if index < 0:
+            raise ControllerError(f"Cannot command unconfigured TBD servo index ({index})")
+        clamped = max(0, min(180, int(angle)))
+        resp = await self.send(f"M280 P{index} S{clamped}", timeout=3.0)
+        if not resp.ok:
+            raise ControllerError(resp.error or f"M280 failed on servo {index}")
+
+    async def read_endstops(self) -> dict[str, bool]:
+        resp = await self.send("M119", timeout=3.0)
+        parsed = parse_m119(resp.lines)
+        if parsed:
+            self._endstops.update(parsed)
+        return dict(self._endstops)
+
+    async def read_settings(self, *, force: bool = True) -> dict[str, str]:
+        if not force and self._settings:
+            return dict(self._settings)
+        resp = await self.send("M503", timeout=5.0)
+        settings: dict[str, str] = {}
+        for idx, line in enumerate(resp.lines):
+            clean = line.replace("echo:", "").strip()
+            if clean:
+                key = clean.split(" ", 1)[0]
+                if key in settings:
+                    key = f"{key}_{idx}"
+                settings[key] = clean
+        self._settings = settings
+        return dict(settings)
+
+    async def hold(self) -> None:
+        """Marlin quickstop (M410) halts planned moves cleanly."""
+        self._held = True
+        self._moving = False
+        if self.status == ConnState.READY:
+            with suppress(Exception):
+                await self.send("M410", timeout=2.0)
+
+    async def resume(self) -> None:
+        self._held = False
+
+    async def estop_reset(self) -> None:
+        self._held = False
+        self._moving = False
+        self._m112_triggered = False
+        self._settings.clear()
+        if self.status == ConnState.READY:
+            with suppress(Exception):
+                await self.send("M999", timeout=3.0)
+        else:
+            await self._open_connection()
+
+    async def emergency_stop_m112(self) -> None:
+        """Send Marlin M112 immediate emergency stop bypassing queue."""
+        self._m112_triggered = True
+        self._moving = False
+        if self._writer is not None:
+            with suppress(Exception):
+                self._writer.write(b"M112\n")
+                await self._writer.drain()
+                self._log("TX", "M112")

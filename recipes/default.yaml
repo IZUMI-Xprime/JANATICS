@@ -1,0 +1,221 @@
+name: default
+description: Standard 19-step bearing assembly, 7-ball servo feed, spacer placement
+  & press, glass-bed ESP32-CAM vision inspection, and Accept/Reject segregation.
+cycle_count: 5
+batch_pause_s: 10.0
+ball_count: 7
+steps:
+- id: 1
+  name: Rotate dispenser arm to pickup
+  subsystem: dispenser
+  action: move
+  params:
+    axis: dispenser_arm
+    to: 120
+    feed: 3000
+  wait: move_complete
+  timeout: 5.0
+  on_timeout: alarm
+- id: 2
+  name: Dispense rings onto transfer shuttle
+  subsystem: dispenser
+  action: move
+  params:
+    axis: dispenser_arm
+    to: 0
+    feed: 3000
+  wait: move_complete
+  timeout: 5.0
+  on_timeout: alarm
+- id: 3
+  name: Transfer shuttle to inner shift station
+  subsystem: transfer
+  action: move
+  params:
+    axis: transfer_x
+    to: 135
+    feed: 5400
+  wait: move_complete
+  timeout: 6.0
+  on_timeout: alarm
+- id: 4
+  name: Pulse inner ring lateral shift
+  subsystem: inner_shift
+  action: valve
+  params:
+    output: valve_inner_shift
+    state: pulse
+    duration_s: 0.25
+  wait: delay
+  timeout: 3.0
+  on_timeout: alarm
+- id: 5
+  name: Transfer shuttle to 7-ball gate
+  subsystem: transfer
+  action: move
+  params:
+    axis: transfer_x
+    to: 265
+    feed: 5400
+  wait: move_complete
+  timeout: 6.0
+  on_timeout: alarm
+- id: 6
+  name: Release 7 balls via servo gate
+  subsystem: ball_feed
+  action: servo
+  params:
+    output: servo_ball_gate
+    angle: 95
+    return_angle: 15
+    dwell_s: 0.25
+  wait: delay
+  timeout: 3.0
+  on_timeout: alarm
+- id: 7
+  name: Index ball distancing mechanism
+  subsystem: distancer
+  action: move
+  params:
+    axis: ball_distancer
+    to: 180
+    feed: 3600
+  wait: move_complete
+  timeout: 5.0
+  on_timeout: retry 1
+- id: 8
+  name: Return ball distancer home
+  subsystem: distancer
+  action: move
+  params:
+    axis: ball_distancer
+    to: 0
+    feed: 3600
+  wait: move_complete
+  timeout: 5.0
+  on_timeout: alarm
+- id: 9
+  name: Move gripper to spacer magazine
+  subsystem: gripper
+  action: move
+  params:
+    axes:
+      gripper_x: 40
+      gripper_y: 35
+      gripper_z: 65
+    feed: 3600
+  wait: move_complete
+  timeout: 6.0
+  on_timeout: alarm
+- id: 10
+  name: Clamp spring-loaded spacer
+  subsystem: gripper
+  action: valve
+  params:
+    output: gripper_jaw
+    state: true
+    dwell_s: 0.2
+  wait: delay
+  timeout: 3.0
+  on_timeout: alarm
+- id: 11
+  name: Move spacer over bearing nest
+  subsystem: gripper
+  action: move
+  params:
+    axes:
+      gripper_x: 185
+      gripper_y: 120
+      gripper_z: 20
+    feed: 3600
+  wait: move_complete
+  timeout: 6.0
+  on_timeout: alarm
+- id: 12
+  name: Release spacer into assembly
+  subsystem: gripper
+  action: valve
+  params:
+    output: gripper_jaw
+    state: false
+    dwell_s: 0.15
+  wait: delay
+  timeout: 3.0
+  on_timeout: alarm
+- id: 13
+  name: Retract gripper Z clear of press
+  subsystem: gripper
+  action: move
+  params:
+    axis: gripper_z
+    to: 0
+    feed: 3000
+  wait: move_complete
+  timeout: 5.0
+  on_timeout: alarm
+- id: 14
+  name: Transfer shuttle to pneumatic press
+  subsystem: transfer
+  action: move
+  params:
+    axis: transfer_x
+    to: 410
+    feed: 5400
+  wait: move_complete
+  timeout: 6.0
+  on_timeout: alarm
+- id: 15
+  name: Actuate pneumatic press
+  subsystem: press
+  action: valve
+  params:
+    output: valve_press
+    state: pulse
+    duration_s: 0.45
+  wait: delay
+  timeout: 4.0
+  on_timeout: alarm
+- id: 16
+  name: Transfer shuttle to glass-bed camera
+  subsystem: transfer
+  action: move
+  params:
+    axis: transfer_x
+    to: 540
+    feed: 5400
+  wait: move_complete
+  timeout: 6.0
+  on_timeout: alarm
+- id: 17
+  name: Inspect presence, engagement & orientation
+  subsystem: vision
+  action: vision_inspect
+  params:
+    led_output: inspection_led
+    settle_s: 0.15
+  wait: vision_result
+  timeout: 5.0
+  on_timeout: alarm
+- id: 18
+  name: Pneumatic diverter to Accept/Reject
+  subsystem: diverter
+  action: divert
+  params:
+    output: valve_diverter
+    pass_state: false
+    fail_state: true
+    dwell_s: 0.35
+  wait: delay
+  timeout: 4.0
+  on_timeout: alarm
+- id: 19
+  name: Update counters, log part & return shuttle
+  subsystem: transfer
+  action: counter
+  params:
+    return_axis: transfer_x
+    return_to: 0
+    return_feed: 6000
+  wait: move_complete
+  timeout: 6.0
+  on_timeout: alarm

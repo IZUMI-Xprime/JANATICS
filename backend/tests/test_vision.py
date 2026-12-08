@@ -1,0 +1,86 @@
+"""Tests for pluggable OpenCV VisionPipeline integrating bearing_vision.bearing_cv."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from backend.core.config import VisionConfig
+from backend.drivers.sim.vision_sim import synthesize_bearing_frame
+from backend.vision.pipeline import VisionPipeline
+
+
+def test_vision_pipeline_pass_and_defects(tmp_path: Path) -> None:
+    cfg = VisionConfig()
+    pipeline = VisionPipeline()
+
+    # 1. Nominal PASS bearing (outer + inner ring, dark crown, 7 evenly spaced metallic balls)
+    pass_frame = synthesize_bearing_frame(cfg, defect="pass")
+    pass_out = pipeline.inspect(pass_frame, cfg)
+    assert pass_out.verdict == "PASS"
+    assert len(pass_out.checks) == 3
+    for chk in pass_out.checks:
+        d = chk.to_dict()
+        assert {"name", "pass", "value", "threshold", "roi"}.issubset(d.keys())
+        assert d["pass"] is True
+
+    saved_path, url = pipeline.save_annotated(pass_out, tmp_path, seq_number=1)
+    assert saved_path.exists()
+    assert url.startswith("/img/00001_PASS_")
+
+    # 2. Missing ball defect -> presence fails
+    missing_ball = synthesize_bearing_frame(cfg, defect="missing_ball")
+    mb_out = pipeline.inspect(missing_ball, cfg)
+    assert mb_out.verdict == "FAIL"
+    checks_by_name = {c.name: c for c in mb_out.checks}
+    assert checks_by_name["presence"].passed is False
+
+    # 3. Missing spacer crown -> engagement fails
+    missing_spacer = synthesize_bearing_frame(cfg, defect="missing_spacer")
+    ms_out = pipeline.inspect(missing_spacer, cfg)
+    assert ms_out.verdict == "FAIL"
+    assert {c.name: c for c in ms_out.checks}["engagement"].passed is False
+
+    # 4. Skewed ball spacing -> orientation fails
+    skewed = synthesize_bearing_frame(cfg, defect="skewed_balls")
+    sk_out = pipeline.inspect(skewed, cfg)
+    assert sk_out.verdict == "FAIL"
+    assert {c.name: c for c in sk_out.checks}["orientation"].passed is False
+
+    # 5. Empty glass bed -> presence fails
+    empty = synthesize_bearing_frame(cfg, defect="empty_bed")
+    em_out = pipeline.inspect(empty, cfg)
+    assert em_out.verdict == "FAIL"
+    assert {c.name: c for c in em_out.checks}["presence"].passed is False
+
+    # 6. Out-of-frame ROI fails gracefully without crashing
+    oof_cfg = cfg.model_copy(deep=True)
+    oof_cfg.roi.cx = -500
+    oof_cfg.roi.cy = -500
+    oof_out = pipeline.inspect(pass_frame, oof_cfg)
+    assert oof_out.verdict == "FAIL"
+
+    # 7. Mask overlay + lighting sanity checks (TOO_DARK / OVEREXPOSED)
+    import numpy as np
+    from backend.vision.pipeline import build_bearing_cv_dict
+    from bearing_vision.bearing_cv import auto_center_roi
+
+    mask_out = pipeline.inspect(pass_frame, cfg, include_mask=True)
+    assert mask_out.verdict == "PASS"
+    assert mask_out.raw_metrics["lighting"] == "OK"
+
+    dark_out = pipeline.inspect(np.zeros_like(pass_frame), cfg)
+    assert dark_out.verdict == "FAIL"
+    assert dark_out.raw_metrics["lighting"] == "TOO_DARK"
+
+    bright_out = pipeline.inspect(np.full_like(pass_frame, 255), cfg)
+    assert bright_out.verdict == "FAIL"
+    assert bright_out.raw_metrics["lighting"] == "OVEREXPOSED"
+
+    # 8. Auto-center detects shifted bearing ring center accurately
+    shifted_cfg = cfg.model_copy(deep=True)
+    shifted_cfg.roi.cx = 285
+    shifted_cfg.roi.cy = 215
+    shifted_frame = synthesize_bearing_frame(shifted_cfg, defect="pass")
+    cx, cy, det_r = auto_center_roi(shifted_frame, build_bearing_cv_dict(cfg))
+    assert det_r is not None
+    assert abs(cx - 285) <= 5 and abs(cy - 215) <= 5

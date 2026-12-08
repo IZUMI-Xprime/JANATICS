@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+backend/data/
+backend/config/backups/
+frontend/node_modules/
+frontend/dist/
+.venv/
+
+# agent / editor state
+.freebuff/
+*.tsbuildinfo
+
+# runtime output
+*.log
+logs/

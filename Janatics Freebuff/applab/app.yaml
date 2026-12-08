@@ -1,0 +1,5 @@
+name: JANATICS
+icon: 😀
+ports:
+  - 8000
+bricks: []

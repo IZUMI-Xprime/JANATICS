@@ -1,0 +1,591 @@
+import React, { useCallback, useEffect, useState } from "react";
+import { IconArrowLeft, IconArrowRight } from "../components/Icons";
+import { Panel } from "../components/Panel";
+import { Recipe, RecipeStep, useHmi } from "../store/hmiStore";
+import { axisUnit, feedToDisplay, formatDateTime, speedUnitLabel } from "../utils/format";
+
+const STEP_SIZES = [0.1, 1, 10, 50];
+const FEED_PRESETS = [
+  { label: "Slow", mult: 0.35 },
+  { label: "Med", mult: 0.7 },
+  { label: "Fast", mult: 1.0 },
+];
+const STEP_PRESET_TYPES = ["Pick", "Place", "Clearance", "Home point"] as const;
+
+interface SavedLogEntry {
+  axisLabel: string;
+  posText: string;
+  stepName: string;
+  program: string;
+  ts: number;
+}
+
+export const ManualScreen: React.FC = () => {
+  const { telemetry, config, refreshRecipe, pushFeedback, apiCall } = useHmi();
+  const axesList = Object.entries(config?.axes ?? {});
+
+  const [stepSize, setStepSize] = useState<number>(10);
+  const [feedMult, setFeedMult] = useState<number>(0.7);
+  const [selectedAxis, setSelectedAxis] = useState<string>("transfer_x");
+  const [gotoTarget, setGotoTarget] = useState<string>("0");
+  const [busy, setBusy] = useState(false);
+
+  const [programs, setPrograms] = useState<string[]>(["default"]);
+  const [targetProg, setTargetProg] = useState<string>(telemetry.machine.recipe || "default");
+  const [presetType, setPresetType] = useState<string>("Pick");
+  const [stepName, setStepName] = useState<string>("");
+  const [recentSaved, setRecentSaved] = useState<SavedLogEntry[]>([]);
+
+  useEffect(() => {
+    if (axesList.length > 0 && !axesList.some(([k]) => k === selectedAxis)) {
+      setSelectedAxis(axesList[0][0]);
+    }
+  }, [axesList, selectedAxis]);
+
+  useEffect(() => {
+    const pos = telemetry.axes[selectedAxis]?.pos;
+    if (pos !== undefined) {
+      setGotoTarget(pos.toFixed(1));
+    }
+  }, [selectedAxis]);
+
+  const loadPrograms = useCallback(async () => {
+    try {
+      const res = await apiCall<{ active: string; recipes: string[] }>("/recipes", { silent: true });
+      setPrograms(res.recipes);
+      setTargetProg((prev) => (res.recipes.includes(prev) ? prev : res.active));
+    } catch {
+      // ignore
+    }
+  }, [apiCall]);
+
+  useEffect(() => {
+    loadPrograms();
+  }, [loadPrograms]);
+
+  const st = telemetry.machine.state;
+  const inManual = st === "MANUAL";
+  const isCycleBusy = st === "RUNNING" || st === "PAUSED" || st === "CYCLE_PAUSE";
+  const estopActive = Boolean(telemetry.inputs.estop);
+  const canSwitchManual = !estopActive && (st === "IDLE" || st === "HOMING_REQUIRED");
+
+  const selCfg = config?.axes[selectedAxis];
+  const selUnit = axisUnit(selCfg?.units);
+  const selSpeedUnit = speedUnitLabel(selCfg?.units);
+  const selBaseFeed = selCfg?.home_feed ?? 2400;
+
+  const jogAxis = async (axis: string, delta: number) => {
+    setSelectedAxis(axis);
+    const axCfg = config?.axes[axis];
+    const feed = Math.round((axCfg?.home_feed ?? 2400) * feedMult);
+    setBusy(true);
+    try {
+      await apiCall("/manual/jog", { method: "POST", body: { axis, delta, feed } });
+    } catch {
+      // handled
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const goToPosition = async () => {
+    const num = Number(gotoTarget);
+    if (!Number.isFinite(num)) {
+      pushFeedback("alarm", "Enter a valid numeric target position");
+      return;
+    }
+    const feed = Math.round((selCfg?.home_feed ?? 2400) * feedMult);
+    setBusy(true);
+    try {
+      await apiCall("/manual/jog", { method: "POST", body: { axis: selectedAxis, target: num, feed } });
+    } catch {
+      // handled
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const homeSingleAxis = async (axis: string) => {
+    setBusy(true);
+    try {
+      await apiCall("/cmd/home", { method: "POST", body: { axes: [axis] } });
+    } catch {
+      // handled
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const posOf = (axis: string) => Number((telemetry.axes[axis]?.pos ?? 0).toFixed(2));
+
+  const teachSelectedMotor = async () => {
+    const name = stepName.trim();
+    if (!name) {
+      pushFeedback("alarm", "Enter a step name before saving position");
+      return;
+    }
+    const axCfg = config?.axes[selectedAxis];
+    if (!axCfg) return;
+
+    setBusy(true);
+    try {
+      const rec = await apiCall<Recipe>(`/recipes/${encodeURIComponent(targetProg)}`);
+      const nextId = rec.steps.reduce((m, s) => Math.max(m, s.id), 0) + 1;
+      const savedPos = posOf(selectedAxis);
+      const unit = axisUnit(axCfg.units);
+      const newStep: RecipeStep = {
+        id: nextId,
+        name,
+        subsystem: axCfg.subsystem,
+        action: "move",
+        params: {
+          axis: selectedAxis,
+          to: savedPos,
+          feed: Math.round(axCfg.home_feed * feedMult),
+        },
+        wait: "move_complete",
+        timeout: 5.0,
+        on_timeout: "halt",
+      };
+
+      const updated: Recipe = { ...rec, steps: [...rec.steps, newStep] };
+      await apiCall(`/recipes/${encodeURIComponent(targetProg)}`, { method: "PUT", body: updated });
+      await refreshRecipe(targetProg);
+      setRecentSaved((prev) => [
+        {
+          axisLabel: axCfg.label,
+          posText: `${savedPos.toFixed(1)} ${unit}`,
+          stepName: name,
+          program: targetProg,
+          ts: Date.now(),
+        },
+        ...prev.slice(0, 4),
+      ]);
+      setStepName("");
+      pushFeedback("ok", `Saved "${name}" (${savedPos} ${unit}) to "${targetProg}"`);
+    } catch {
+      // handled
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const disabled = !inManual || estopActive || busy;
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: "var(--gap)", height: "100%", minHeight: 0 }}>
+      {/* Calm Status Bar (amber ONLY when cycle is running; neutral otherwise per section 5.3) */}
+      <div
+        className="notice-bar"
+        style={{
+          borderColor: estopActive
+            ? "var(--alarm)"
+            : isCycleBusy
+            ? "var(--warn)"
+            : inManual
+            ? "var(--info)"
+            : "var(--border-strong)",
+          background: estopActive
+            ? "var(--alarm-bg)"
+            : isCycleBusy
+            ? "var(--warn-bg)"
+            : inManual
+            ? "var(--info-bg)"
+            : "var(--bg-1)",
+        }}
+      >
+        <span>
+          {estopActive
+            ? "Jog blocked: hardware E-Stop is active."
+            : isCycleBusy
+            ? `Jog blocked while machine is ${st.toLowerCase()}.`
+            : inManual
+            ? "Manual jog is active. Select a motor row to jog or command a target."
+            : "Manual jog is off. Enable to move axes."}
+        </span>
+
+        {canSwitchManual && (
+          <button
+            className="btn-sm"
+            onClick={() => apiCall("/cmd/mode", { method: "POST", body: { mode: "MANUAL" } })}
+            style={{ minHeight: "40px" }}
+          >
+            Enable manual jog
+          </button>
+        )}
+        {inManual && (
+          <button
+            className="btn-sm"
+            onClick={() => apiCall("/cmd/mode", { method: "POST", body: { mode: "AUTO" } })}
+            style={{ minHeight: "40px" }}
+          >
+            Exit manual mode
+          </button>
+        )}
+      </div>
+
+      <div style={{ display: "grid", gridTemplateColumns: "64% minmax(0, 1fr)", gap: "var(--gap)", flex: 1, minHeight: 0 }}>
+        {/* Left: Uniform 8-Motor Jog Rows + Go To Position */}
+        <Panel
+          title={`Axis Jog Control (${axesList.length} Axes)`}
+          right={
+            <span className="mono" style={{ fontSize: "13px", color: "var(--text-1)" }}>
+              Selected: <strong style={{ color: "var(--text-0)" }}>{selCfg?.label ?? selectedAxis}</strong>
+            </span>
+          }
+          bodyClassName="flush"
+          bodyStyle={{ display: "flex", flexDirection: "column", overflow: "hidden" }}
+        >
+          {/* Step & Speed Bar (unit-aware!) */}
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: "8px",
+              padding: "8px 10px",
+              borderBottom: "1px solid var(--border)",
+              background: "var(--bg-2)",
+              flexShrink: 0,
+            }}
+          >
+            <span style={{ fontSize: "14px", color: "var(--text-1)", fontWeight: 600 }}>Step</span>
+            <div className="btn-segmented-group">
+              {STEP_SIZES.map((s) => (
+                <button
+                  key={s}
+                  className={`btn-seg mono ${stepSize === s ? "active" : ""}`}
+                  style={{ minHeight: "38px", padding: "3px 10px", fontSize: "14px" }}
+                  onClick={() => setStepSize(s)}
+                >
+                  {s} {selUnit}
+                </button>
+              ))}
+            </div>
+
+            <span style={{ fontSize: "14px", color: "var(--text-1)", fontWeight: 600, marginLeft: "6px" }}>Speed</span>
+            <div className="btn-segmented-group">
+              {FEED_PRESETS.map((f) => {
+                const disp = feedToDisplay(selBaseFeed * f.mult, selCfg?.units);
+                return (
+                  <button
+                    key={f.label}
+                    className={`btn-seg mono ${feedMult === f.mult ? "active" : ""}`}
+                    style={{ minHeight: "38px", padding: "3px 10px", fontSize: "14px" }}
+                    onClick={() => setFeedMult(f.mult)}
+                  >
+                    {f.label} {disp}
+                  </button>
+                );
+              })}
+            </div>
+            <span className="mono" style={{ fontSize: "12px", color: "var(--text-dim)" }}>
+              {selSpeedUnit}
+            </span>
+          </div>
+
+          {/* 8 Axis Rows */}
+          <div style={{ flex: 1, overflowY: "auto", padding: "6px 8px", display: "flex", flexDirection: "column", gap: "5px" }}>
+            {axesList.map(([name, ax]) => {
+              const t = telemetry.axes[name];
+              const p = t?.pos ?? 0;
+              const isHomed = Boolean(t?.homed);
+              const unit = axisUnit(ax.units);
+              const minT = ax.min_travel ?? 0;
+              const maxT = ax.max_travel ?? 100;
+              const pct = Math.min(100, Math.max(0, ((p - minT) / Math.max(1, maxT - minT)) * 100));
+              const isSelected = name === selectedAxis;
+
+              return (
+                <div
+                  key={name}
+                  onClick={() => setSelectedAxis(name)}
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "minmax(130px, 1.15fr) minmax(90px, 1fr) 92px auto auto auto",
+                    alignItems: "center",
+                    gap: "8px",
+                    padding: "6px 10px",
+                    borderRadius: "var(--radius-panel)",
+                    border: "1px solid var(--border)",
+                    borderLeft: isSelected ? "4px solid var(--info)" : "1px solid var(--border)",
+                    paddingLeft: isSelected ? "7px" : "10px",
+                    background: isSelected ? "var(--info-bg)" : "var(--bg-2)",
+                    cursor: "pointer",
+                  }}
+                >
+                  {/* Axis Name + Homed LED */}
+                  <div style={{ display: "flex", alignItems: "center", gap: "7px", minWidth: 0 }}>
+                    <span
+                      title={isHomed ? "Homed" : "Unverified"}
+                      className="status-dot"
+                      style={{ background: isHomed ? "var(--ok)" : "var(--warn)" }}
+                    />
+                    <span style={{ fontWeight: 600, fontSize: "15px", lineHeight: 1.2 }}>{ax.label}</span>
+                  </div>
+
+                  {/* Position Bar with Min / Max & Soft-limit Markers */}
+                  <div style={{ display: "flex", flexDirection: "column", gap: "3px" }}>
+                    <div className="bar-track" style={{ height: "8px" }}>
+                      <div
+                        className={`bar-fill ${isHomed ? (isSelected ? "active" : "") : "warn"}`}
+                        style={{ width: `${isHomed ? pct : 0}%` }}
+                      />
+                      <div className="bar-thresh" style={{ left: "2px", background: "var(--warn)" }} title={`Min ${minT}`} />
+                      <div className="bar-thresh" style={{ right: "2px", background: "var(--warn)" }} title={`Max ${maxT}`} />
+                    </div>
+                    <div
+                      className="mono"
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        fontSize: "11px",
+                        color: "var(--text-dim)",
+                      }}
+                    >
+                      <span>{minT}</span>
+                      <span>
+                        {maxT} {unit}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Position Readout */}
+                  <div style={{ textAlign: "right" }}>
+                    <span className="num-val" style={{ fontSize: "16px", color: isHomed ? "var(--text-0)" : "var(--text-dim)" }}>
+                      {isHomed ? p.toFixed(1) : "?"}
+                    </span>
+                    <span className="num-unit">{unit}</span>
+                  </div>
+
+                  {/* Neutral Jog - Button */}
+                  <button
+                    disabled={disabled}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      jogAxis(name, -stepSize);
+                    }}
+                    style={{ minHeight: "48px", minWidth: "96px", padding: "4px 8px", fontSize: "14px" }}
+                  >
+                    <IconArrowLeft size={14} />
+                    <span className="mono">
+                      -{stepSize} {unit}
+                    </span>
+                  </button>
+
+                  {/* Neutral Jog + Button */}
+                  <button
+                    disabled={disabled}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      jogAxis(name, stepSize);
+                    }}
+                    style={{ minHeight: "48px", minWidth: "96px", padding: "4px 8px", fontSize: "14px" }}
+                  >
+                    <span className="mono">
+                      +{stepSize} {unit}
+                    </span>
+                    <IconArrowRight size={14} />
+                  </button>
+
+                  {/* Single Axis Home Button */}
+                  <button
+                    disabled={disabled}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      homeSingleAxis(name);
+                    }}
+                    style={{ minHeight: "48px", minWidth: "60px", padding: "4px 8px", fontSize: "14px" }}
+                  >
+                    Home
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Go to position bar for selected axis (section 5.3) */}
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "10px",
+              padding: "8px 10px",
+              borderTop: "1px solid var(--border)",
+              background: "var(--bg-2)",
+              flexShrink: 0,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+              <span style={{ fontSize: "15px", fontWeight: 600 }}>Go to position:</span>
+              <span style={{ fontSize: "14px", color: "var(--text-1)" }}>{selCfg?.label}</span>
+              <input
+                type="number"
+                step="0.5"
+                min={selCfg?.min_travel ?? 0}
+                max={selCfg?.max_travel ?? 620}
+                disabled={disabled}
+                value={gotoTarget}
+                onChange={(e) => setGotoTarget(e.target.value)}
+                className="mono"
+                style={{ width: "100px", minHeight: "42px" }}
+              />
+              <span className="mono" style={{ color: "var(--text-dim)" }}>
+                {selUnit}
+              </span>
+            </div>
+
+            <button
+              disabled={disabled}
+              onClick={goToPosition}
+              style={{ minHeight: "44px", minWidth: "110px" }}
+            >
+              Move to target
+            </button>
+          </div>
+        </Panel>
+
+        {/* Right: Save Position to Program + Last 5 Saved Positions */}
+        <Panel
+          title="Save Position to Program"
+          bodyStyle={{ display: "flex", flexDirection: "column", gap: "10px" }}
+        >
+          {/* Selected Motor Readout */}
+          <div
+            style={{
+              padding: "10px 12px",
+              borderRadius: "var(--radius-panel)",
+              background: "var(--bg-0)",
+              border: "1px solid var(--border-strong)",
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+            }}
+          >
+            <div>
+              <div style={{ fontSize: "13px", color: "var(--text-1)" }}>Selected Motor</div>
+              <div style={{ fontWeight: 700, fontSize: "16px" }}>{selCfg?.label ?? selectedAxis}</div>
+            </div>
+            <div style={{ textAlign: "right" }}>
+              <span
+                className="num-val"
+                style={{
+                  fontSize: "22px",
+                  color: telemetry.axes[selectedAxis]?.homed ? "var(--text-0)" : "var(--text-dim)",
+                }}
+              >
+                {telemetry.axes[selectedAxis]?.homed ? posOf(selectedAxis).toFixed(1) : "?"}
+              </span>
+              <span className="num-unit">{selUnit}</span>
+              {!telemetry.axes[selectedAxis]?.homed && (
+                <div style={{ fontSize: "11px", color: "var(--warn)" }}>unverified</div>
+              )}
+            </div>
+          </div>
+
+          <label style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+            <span style={{ fontSize: "14px", color: "var(--text-1)", fontWeight: 600 }}>Target program</span>
+            <select value={targetProg} onChange={(e) => setTargetProg(e.target.value)}>
+              {programs.map((p) => (
+                <option key={p} value={p}>
+                  {p} {p === telemetry.machine.recipe ? "(Active)" : ""}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          {/* Segmented Single-Choice Point Type Control */}
+          <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+            <span style={{ fontSize: "14px", color: "var(--text-1)", fontWeight: 600 }}>Point type</span>
+            <div className="btn-segmented-group" style={{ width: "100%" }}>
+              {STEP_PRESET_TYPES.map((pt) => (
+                <button
+                  key={pt}
+                  className={`btn-seg ${presetType === pt ? "active" : ""}`}
+                  style={{ flex: 1, padding: "4px 6px", fontSize: "13px" }}
+                  onClick={() => {
+                    setPresetType(pt);
+                    setStepName(`${selCfg?.label.split(" ")[0] ?? ""} ${pt}`.trim());
+                  }}
+                >
+                  {pt}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <label style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+            <span style={{ fontSize: "14px", color: "var(--text-1)", fontWeight: 600 }}>Step name</span>
+            <input
+              placeholder="Enter step name..."
+              value={stepName}
+              onChange={(e) => setStepName(e.target.value)}
+            />
+          </label>
+
+          {/* Fill Middle Space with Last 5 Saved Positions (section 5.3) */}
+          <div
+            style={{
+              flex: 1,
+              minHeight: "80px",
+              display: "flex",
+              flexDirection: "column",
+              gap: "4px",
+              borderTop: "1px solid var(--border)",
+              paddingTop: "8px",
+              overflowY: "auto",
+            }}
+          >
+            <div style={{ fontSize: "13px", fontWeight: 700, color: "var(--text-1)", textTransform: "uppercase", letterSpacing: "0.05em" }}>
+              Last 5 Saved Positions
+            </div>
+            {recentSaved.length === 0 ? (
+              <div style={{ fontSize: "14px", color: "var(--text-dim)", paddingTop: "6px" }}>
+                No positions saved in this session yet.
+              </div>
+            ) : (
+              recentSaved.map((entry, idx) => (
+                <div
+                  key={idx}
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: "6px",
+                    padding: "5px 8px",
+                    background: "var(--bg-0)",
+                    border: "1px solid var(--border)",
+                    borderRadius: "var(--radius-tag)",
+                    fontSize: "13px",
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {entry.stepName}
+                    </div>
+                    <div style={{ color: "var(--text-dim)", fontSize: "12px" }}>
+                      {entry.axisLabel} · {entry.program} · {formatDateTime(entry.ts)}
+                    </div>
+                  </div>
+                  <span className="mono" style={{ fontWeight: 700, flexShrink: 0 }}>
+                    {entry.posText}
+                  </span>
+                </div>
+              ))
+            )}
+          </div>
+
+          <button
+            className="btn-primary"
+            disabled={busy || !stepName.trim()}
+            onClick={teachSelectedMotor}
+            style={{ minHeight: "56px" }}
+          >
+            Save position to {targetProg}
+          </button>
+        </Panel>
+      </div>
+    </div>
+  );
+};

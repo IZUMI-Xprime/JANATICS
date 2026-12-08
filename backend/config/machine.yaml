@@ -1,0 +1,371 @@
+machine:
+  name: JANATICS Bearing Cell 01
+  footprint_mm:
+  - 700
+  - 500
+  mode: sim
+  active_recipe: default
+  engineer_pin: '1234'
+  tablet_screen_size: TBD_TABLET_SCREEN_SIZE
+  yield_warn_pct: 90.0
+  yield_alarm_pct: 75.0
+  cycle_defaults:
+    cycle_count: 5
+    batch_pause_s: 10.0
+    ball_count: 7
+network:
+  host: 0.0.0.0
+  port: 8000
+  ws_rate_hz: 10.0
+  uno_q_ip: TBD_UNO_Q_LAN_IP
+  ssid: TBD_PRIVATE_ROUTER_SSID
+controllers:
+  marlin:
+    enabled: false
+    serial_port: /dev/serial/by-id/TBD_MARLIN_BOARD_USB_ID
+    baudrate: 115200
+    timeout_s: 5.0
+    reconnect_initial_s: 0.5
+    reconnect_max_s: 10.0
+    poll_moving_hz: 8.0
+    poll_idle_hz: 1.5
+    driver_slots: 5
+    board_model: TBD_MARLIN_BOARD_MODEL
+  grbl:
+    enabled: true
+    serial_port: socket://127.0.0.1:8890
+    baudrate: 115200
+    timeout_s: 5.0
+    reconnect_initial_s: 0.5
+    reconnect_max_s: 10.0
+    poll_moving_hz: 10.0
+    poll_idle_hz: 2.0
+    driver_slots: 7
+    board_model: Arduino Mega 2560 (mega6.ino) - 7-axis step engine over UNO Q USB serial
+axes:
+  dispenser_arm:
+    label: Ring Dispenser Arm
+    subsystem: dispenser
+    controller: grbl
+    physical_axis: Y
+    hardware_tag: TBD_MOTOR_SPEC_DISPENSER
+    units: deg
+    steps_per_mm: 80.0
+    max_travel: 360.0
+    min_travel: 0.0
+    home_dir: -1
+    home_feed: 1800.0
+    speed_limits:
+      min_feed: 100.0
+      max_feed: 6000.0
+    sim_speed_scale: 1.0
+  transfer_x:
+    label: Linear Transfer Shuttle
+    subsystem: transfer
+    controller: grbl
+    physical_axis: X
+    hardware_tag: TBD_MOTOR_SPEC_TRANSFER_X
+    units: mm
+    steps_per_mm: 80.0
+    max_travel: 620.0
+    min_travel: 0.0
+    home_dir: -1
+    home_feed: 2400.0
+    speed_limits:
+      min_feed: 100.0
+      max_feed: 9000.0
+    sim_speed_scale: 1.0
+  ball_distancer:
+    label: Ball Distancing Indexer
+    subsystem: distancer
+    controller: grbl
+    physical_axis: Z
+    hardware_tag: TBD_MOTOR_SPEC_DISTANCER
+    units: deg
+    steps_per_mm: 80.0
+    max_travel: 360.0
+    min_travel: 0.0
+    home_dir: -1
+    home_feed: 1500.0
+    speed_limits:
+      min_feed: 100.0
+      max_feed: 5000.0
+    sim_speed_scale: 1.0
+  gripper_x:
+    label: Spacer Gripper X
+    subsystem: gripper
+    controller: grbl
+    physical_axis: A
+    hardware_tag: TBD_MOTOR_SPEC_GRIPPER_X
+    units: mm
+    steps_per_mm: 80.0
+    max_travel: 300.0
+    min_travel: 0.0
+    home_dir: -1
+    home_feed: 2400.0
+    speed_limits:
+      min_feed: 100.0
+      max_feed: 8000.0
+    sim_speed_scale: 1.0
+  gripper_y:
+    label: Spacer Gripper Y
+    subsystem: gripper
+    controller: grbl
+    physical_axis: B
+    hardware_tag: TBD_MOTOR_SPEC_GRIPPER_Y
+    units: mm
+    steps_per_mm: 80.0
+    max_travel: 250.0
+    min_travel: 0.0
+    home_dir: -1
+    home_feed: 2400.0
+    speed_limits:
+      min_feed: 100.0
+      max_feed: 8000.0
+    sim_speed_scale: 1.0
+  gripper_z:
+    label: Spacer Gripper Z
+    subsystem: gripper
+    controller: grbl
+    physical_axis: C
+    hardware_tag: TBD_MOTOR_SPEC_GRIPPER_Z
+    units: mm
+    steps_per_mm: 400.0
+    max_travel: 120.0
+    min_travel: 0.0
+    home_dir: 1
+    home_feed: 1200.0
+    speed_limits:
+      min_feed: 50.0
+      max_feed: 4000.0
+    sim_speed_scale: 1.0
+  axis_7:
+    label: Auxiliary Stepper 7 (TBD)
+    subsystem: auxiliary
+    controller: grbl
+    physical_axis: U
+    hardware_tag: TBD_MOTOR_SPEC_AXIS_7
+    units: mm
+    steps_per_mm: 80.0
+    max_travel: 200.0
+    min_travel: 0.0
+    home_dir: -1
+    home_feed: 1800.0
+    speed_limits:
+      min_feed: 50.0
+      max_feed: 6000.0
+    sim_speed_scale: 1.0
+outputs:
+  valve_inner_shift:
+    label: Inner Ring Lateral Shift Cylinder
+    subsystem: inner_shift
+    kind: valve
+    controller: marlin
+    pin: -1
+    pin_tag: TBD_MARLIN_PIN_INNER_SHIFT
+    cylinder_spec: TBD_CYLINDER_INNER_SHIFT
+    active_high: true
+    closed_angle: 0
+    open_angle: 90
+    travel_time_s: 0.3
+  gripper_jaw:
+    label: Spacer Gripper Actuator
+    subsystem: gripper
+    kind: valve
+    controller: marlin
+    pin: -1
+    pin_tag: TBD_MARLIN_PIN_GRIPPER_JAW
+    cylinder_spec: TBD_ACTUATOR_SPACER_GRIPPER
+    active_high: true
+    closed_angle: 0
+    open_angle: 90
+    travel_time_s: 0.25
+  valve_press:
+    label: Pneumatic Press Cylinder
+    subsystem: press
+    kind: valve
+    controller: marlin
+    pin: -1
+    pin_tag: TBD_MARLIN_PIN_PRESS
+    cylinder_spec: TBD_CYLINDER_SPACER_PRESS
+    active_high: true
+    closed_angle: 0
+    open_angle: 90
+    travel_time_s: 0.45
+  valve_diverter:
+    label: Accept/Reject Diverter Cylinder
+    subsystem: diverter
+    kind: valve
+    controller: marlin
+    pin: -1
+    pin_tag: TBD_MARLIN_PIN_DIVERTER
+    cylinder_spec: TBD_CYLINDER_SEGREGATION_DIVERTER
+    active_high: true
+    closed_angle: 0
+    open_angle: 90
+    travel_time_s: 0.3
+  inspection_led:
+    label: Glass-Bed Top Inspection LED
+    subsystem: vision
+    kind: mosfet
+    controller: marlin
+    pin: -1
+    pin_tag: TBD_MARLIN_PIN_VISION_LED
+    cylinder_spec: TBD_LED_SPEC
+    active_high: true
+    closed_angle: 0
+    open_angle: 90
+    travel_time_s: 0.05
+  servo_ball_gate:
+    label: 7-Ball Release Servo Gate
+    subsystem: ball_feed
+    kind: servo
+    controller: marlin
+    pin: 0
+    pin_tag: TBD_SERVO_INDEX_BALL_GATE
+    cylinder_spec: TBD_SERVO_BALL_GATE_SPEC
+    active_high: true
+    closed_angle: 15
+    open_angle: 95
+    travel_time_s: 0.25
+inputs:
+  estop:
+    label: Hardware E-Stop Loop
+    kind: safety
+    controller: marlin
+    pin_tag: TBD_PIN_ESTOP_SENSE
+    normally_closed: true
+    endstop_key: null
+    active_label: OPEN (TRIPPED)
+    clear_label: CLOSED (OK)
+    abnormal_when: true
+vision:
+  camera_model: ESP32-CAM (MJPEG over Wi-Fi, inspected on the UNO Q)
+  stream_url: http://TBD_ESP32_CAM_IP:81/stream
+  led_output: inspection_led
+  led_settle_ms: 150
+  capture_timeout_s: 3.0
+  sim_pass_probability: 0.8
+  sim_sample_dir: ''
+  roi:
+    cx: 320
+    cy: 240
+    r_inner: 84
+    r_outer: 119
+  thresholds:
+    expected_ball_count: 7
+    ball_mode: 1
+    ball_r_min: 3
+    ball_r_max: 26
+    hough_p2: 22
+    ball_v_min: 115
+    ball_s_max: 140
+    h_min: 0
+    h_max: 179
+    s_min: 0
+    s_max: 120
+    v_min: 0
+    v_max: 75
+    min_crown_area: 3500
+    min_presence_edges: 500
+    min_angular_uniformity: 0.72
+twin:
+  glb_url: /model/machine.glb
+  glb_file_status: TBD_FUSION_GLB_EXPORT
+  default_renderer: 3d
+  nodes:
+    dispenser_arm:
+      glb_node: TBD_GLB_NODE_DISPENSER_ARM
+      motion: rotary
+      direction:
+      - 0.0
+      - 1.0
+      - 0.0
+      scale: 0.0174532925
+      offset: 0.0
+    transfer_x:
+      glb_node: TBD_GLB_NODE_TRANSFER_SHUTTLE
+      motion: linear
+      direction:
+      - 1.0
+      - 0.0
+      - 0.0
+      scale: 0.001
+      offset: -0.31
+    ball_distancer:
+      glb_node: TBD_GLB_NODE_BALL_DISTANCER
+      motion: rotary
+      direction:
+      - 0.0
+      - 1.0
+      - 0.0
+      scale: 0.0174532925
+      offset: 0.0
+    gripper_x:
+      glb_node: TBD_GLB_NODE_GRIPPER_CARRIAGE_X
+      motion: linear
+      direction:
+      - 1.0
+      - 0.0
+      - 0.0
+      scale: 0.001
+      offset: -0.15
+    gripper_y:
+      glb_node: TBD_GLB_NODE_GRIPPER_CARRIAGE_Y
+      motion: linear
+      direction:
+      - 0.0
+      - 0.0
+      - 1.0
+      scale: 0.001
+      offset: -0.125
+    gripper_z:
+      glb_node: TBD_GLB_NODE_GRIPPER_QUILL_Z
+      motion: linear
+      direction:
+      - 0.0
+      - -1.0
+      - 0.0
+      scale: 0.001
+      offset: 0.14
+  actuators:
+    valve_inner_shift:
+      glb_node: TBD_GLB_NODE_INNER_SHIFT_CYL
+      travel_distance: 0.035
+      motion: linear
+      direction:
+      - 0.0
+      - 0.0
+      - 1.0
+    valve_press:
+      glb_node: TBD_GLB_NODE_PRESS_RAM
+      travel_distance: 0.06
+      motion: linear
+      direction:
+      - 0.0
+      - -1.0
+      - 0.0
+    valve_diverter:
+      glb_node: TBD_GLB_NODE_DIVERTER_PADDLE
+      travel_distance: 0.65
+      motion: rotary
+      direction:
+      - 0.0
+      - 1.0
+      - 0.0
+    servo_ball_gate:
+      glb_node: TBD_GLB_NODE_SERVO_GATE
+      travel_distance: 1.2
+      motion: rotary
+      direction:
+      - 0.0
+      - 0.0
+      - 1.0
+logging:
+  sqlite_path: data/hmi_logs.db
+  serial_log_dir: data/serial_logs
+  serial_log_max_bytes: 1048576
+  serial_log_backups: 5
+  images_dir: data/images
+  max_saved_images: 500
+  max_db_events: 50000

@@ -1,0 +1,17 @@
+[Unit]
+Description=JANATICS Automated Bearing Assembly Cell HMI Backend
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=debian
+WorkingDirectory=/opt/janatics-bearing-hmi
+Environment=MODE=real
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/janatics-bearing-hmi/.venv/bin/uvicorn backend.main:app --host 0.0.0.0 --port 8000
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

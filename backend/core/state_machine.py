@@ -1,0 +1,952 @@
+"""Explicit machine state machine, continuous cycle loop, motion safety, and telemetry builder."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import suppress
+from enum import Enum
+import time
+from typing import Any, Awaitable, Callable
+
+from backend.core.alarms import ActiveAlarm, AlarmManager
+from backend.core.config import ConfigManager, MachineConfig
+from backend.core.logger import ProductionLogger, SerialLogBuffer
+from backend.core.recipes import Recipe, RecipeManager
+from backend.core.sequence import SequenceExecutor, StepFailure
+from backend.drivers.base import ConnState, Controller
+from backend.drivers.disabled import DisabledController
+from backend.drivers.grbl import GrblController
+from backend.drivers.io_mock import IOControllerBridge
+from backend.drivers.marlin import MarlinController
+from backend.drivers.sim.grbl_sim import SimGrblController
+from backend.drivers.sim.marlin_sim import SimMarlinController
+from backend.drivers.sim.vision_sim import SimVisionSource
+from backend.drivers.vision import MjpegVisionSource
+from backend.vision.pipeline import VisionPipeline
+
+
+class MachineState(str, Enum):
+    BOOT = "BOOT"
+    HOMING_REQUIRED = "HOMING_REQUIRED"
+    IDLE = "IDLE"
+    RUNNING = "RUNNING"
+    PAUSED = "PAUSED"
+    CYCLE_PAUSE = "CYCLE_PAUSE"
+    ALARM = "ALARM"
+    ESTOP = "ESTOP"
+    MANUAL = "MANUAL"
+
+
+# Explicit state transition table — illegal transitions are rejected cleanly.
+ALLOWED_TRANSITIONS: dict[MachineState, set[MachineState]] = {
+    MachineState.BOOT: {MachineState.HOMING_REQUIRED, MachineState.ALARM, MachineState.ESTOP},
+    MachineState.HOMING_REQUIRED: {
+        MachineState.IDLE,
+        MachineState.MANUAL,
+        MachineState.ALARM,
+        MachineState.ESTOP,
+    },
+    MachineState.IDLE: {
+        MachineState.RUNNING,
+        MachineState.MANUAL,
+        MachineState.HOMING_REQUIRED,
+        MachineState.ALARM,
+        MachineState.ESTOP,
+    },
+    MachineState.RUNNING: {
+        MachineState.PAUSED,
+        MachineState.CYCLE_PAUSE,
+        MachineState.IDLE,
+        MachineState.HOMING_REQUIRED,
+        MachineState.ALARM,
+        MachineState.ESTOP,
+    },
+    MachineState.PAUSED: {
+        MachineState.RUNNING,
+        MachineState.CYCLE_PAUSE,
+        MachineState.IDLE,
+        MachineState.HOMING_REQUIRED,
+        MachineState.ALARM,
+        MachineState.ESTOP,
+    },
+    MachineState.CYCLE_PAUSE: {
+        MachineState.RUNNING,
+        MachineState.PAUSED,
+        MachineState.IDLE,
+        MachineState.HOMING_REQUIRED,
+        MachineState.ALARM,
+        MachineState.ESTOP,
+    },
+    MachineState.ALARM: {
+        MachineState.HOMING_REQUIRED,
+        MachineState.IDLE,
+        MachineState.ESTOP,
+    },
+    MachineState.ESTOP: {
+        MachineState.HOMING_REQUIRED,
+        MachineState.ALARM,
+    },
+    MachineState.MANUAL: {
+        MachineState.IDLE,
+        MachineState.HOMING_REQUIRED,
+        MachineState.ALARM,
+        MachineState.ESTOP,
+    },
+}
+
+
+class IllegalTransitionError(RuntimeError):
+    """Raised when an operator command violates machine state or interlock rules."""
+
+
+class CommandRejectedError(RuntimeError):
+    """Raised when a command violates safety interlocks, limits, or access mode."""
+
+
+class MachineEngine:
+    """Top-level orchestrator owning drivers, state machine, cycle loop, and telemetry."""
+
+    def __init__(
+        self,
+        config_mgr: ConfigManager,
+        recipe_mgr: RecipeManager,
+        *,
+        sim_speed_multiplier: float = 1.0,
+    ) -> None:
+        self.config_mgr = config_mgr
+        self.recipe_mgr = recipe_mgr
+        self.cfg: MachineConfig = config_mgr.config
+        self.sim_mode: bool = self.cfg.machine.mode == "sim"
+        self.sim_speed_multiplier = sim_speed_multiplier
+
+        db_path = config_mgr.resolve_path(self.cfg.logging.sqlite_path)
+        images_dir = config_mgr.resolve_path(self.cfg.logging.images_dir)
+        serial_dir = config_mgr.resolve_path(self.cfg.logging.serial_log_dir)
+
+        self.logger = ProductionLogger(
+            db_path=db_path,
+            images_dir=images_dir,
+            max_events=self.cfg.logging.max_db_events,
+            max_saved_images=self.cfg.logging.max_saved_images,
+        )
+        self.marlin_log = SerialLogBuffer(
+            "marlin",
+            serial_dir,
+            max_bytes=self.cfg.logging.serial_log_max_bytes,
+            backup_count=self.cfg.logging.serial_log_backups,
+        )
+        self.grbl_log = SerialLogBuffer(
+            "grbl",
+            serial_dir,
+            max_bytes=self.cfg.logging.serial_log_max_bytes,
+            backup_count=self.cfg.logging.serial_log_backups,
+        )
+
+        self._event_listeners: list[Callable[[dict[str, Any]], Awaitable[None] | None]] = []
+
+        if self.sim_mode:
+            self.marlin: Controller = SimMarlinController(
+                self.marlin_log, speed_multiplier=sim_speed_multiplier
+            )
+            self.grbl: Controller = SimGrblController(
+                self.grbl_log, speed_multiplier=sim_speed_multiplier
+            )
+            self.vision_src: SimVisionSource | MjpegVisionSource = SimVisionSource(self.cfg.vision)
+        else:
+            if self.cfg.controllers.marlin.enabled:
+                self.marlin = MarlinController(self.cfg.controllers.marlin, self.marlin_log)
+            else:
+                self.marlin = DisabledController(
+                    "marlin", "Marlin controller disabled in machine.yaml"
+                )
+            if self.cfg.controllers.grbl.enabled:
+                self.grbl = GrblController(self.cfg.controllers.grbl, self.grbl_log)
+            else:
+                self.grbl = DisabledController(
+                    "grbl", "GRBL controller disabled in machine.yaml"
+                )
+            self.vision_src = MjpegVisionSource(self.cfg.vision)
+
+        self.marlin.set_callbacks(
+            on_disconnect=self._on_controller_disconnect,
+            on_fault=self._on_controller_fault,
+        )
+        self.grbl.set_callbacks(
+            on_disconnect=self._on_controller_disconnect,
+            on_fault=self._on_controller_fault,
+        )
+
+        self.io = IOControllerBridge(self.cfg, self.marlin, self.grbl, sim_mode=self.sim_mode)
+        self.vision_pipeline = VisionPipeline()
+        self.executor = SequenceExecutor(self)
+        self.alarm_mgr = AlarmManager(on_alarm_event=self._on_alarm_event)
+
+        self.state: MachineState = MachineState.BOOT
+        self.mode_label: str = "AUTO"
+        self.last_error: str | None = None
+        self.active_recipe: Recipe = self._load_initial_recipe()
+
+        self.axes_state: dict[str, dict[str, Any]] = {
+            name: {"pos": 0.0, "state": "idle", "homed": False}
+            for name in self.cfg.axes
+        }
+        self._motion_in_flight: bool = False
+        self._position_confidence_lost: bool = True
+
+        # Cycle & batch progress
+        self.current_step_id: int | None = None
+        self.current_step_name: str = ""
+        self.current_subsystem: str = ""
+        self.completed_step_ids: list[int] = []
+        self.step_started_ts: float | None = None
+        self.step_elapsed_map: dict[int, float] = {}
+        self.cycle_num: int = 0
+        self.pause_remaining_s: float = 0.0
+        self.pause_total_s: float = 0.0
+        self._skip_cycle_pause: bool = False
+        self._cycle_started_ts: float = 0.0
+
+        # Session-scoped counters & vision telemetry (never show old sim totals on fresh boot)
+        self._session_start_ts: float = time.time()
+        self._stats_since_ts: float | None = self._session_start_ts
+        self.counts: dict[str, Any] = {
+            "total": 0,
+            "accept": 0,
+            "reject": 0,
+            "avg_cycle_time_s": 0.0,
+            "last_cycle_time_s": 0.0,
+        }
+        self.last_vision_verdict: str | None = None
+        self.last_vision_image: str | None = None
+        self.last_vision_checks: list[dict[str, Any]] = []
+        self.last_vision_ts: float | None = None
+        self.last_vision_debug_line: str = ""
+        self.last_vision_metrics: dict[str, Any] = {}
+        self._sample_frame: Any = None
+        self._sample_seq: int = 0
+        all_stats = self.logger.get_production_stats()
+        self._inspection_seq: int = int(all_stats.get("total", 0))
+
+        self._cycle_task: asyncio.Task[None] | None = None
+        self._monitor_task: asyncio.Task[None] | None = None
+        self._running_stop_flag = False
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def _on_alarm_event(self, event_type: str, alarm: ActiveAlarm) -> None:
+        payload = alarm.to_dict()
+        self.logger.log_alarm_event(event_type, payload)
+        self._emit_ws_event({"type": "alarm", "event": event_type, "alarm": payload})
+
+    def _reset_step_state(self) -> None:
+        self.current_step_id = None
+        self.current_step_name = ""
+        self.current_subsystem = ""
+        self.step_started_ts = None
+        self.pause_remaining_s = 0.0
+        self.pause_total_s = 0.0
+
+    def _clear_run_progress(self, *, clear_vision: bool = False) -> None:
+        self.completed_step_ids = []
+        self.step_elapsed_map = {}
+        self._reset_step_state()
+        if clear_vision:
+            self.last_vision_verdict = None
+            self.last_vision_image = None
+            self.last_vision_checks = []
+            self.last_vision_ts = None
+
+    def _load_initial_recipe(self) -> Recipe:
+        try:
+            return self.recipe_mgr.load(self.cfg.machine.active_recipe, self.cfg)
+        except FileNotFoundError:
+            fallback = (self.recipe_mgr.list_recipes() or ["default"])[0]
+            self.last_error = f"Program '{self.cfg.machine.active_recipe}' missing; loaded '{fallback}'"
+            self.logger.log_event("WARN", "recipe", "RECIPE_FALLBACK", self.last_error)
+            return self.recipe_mgr.load(fallback, cfg=None)
+        except Exception as exc:
+            self.last_error = f"Recipe '{self.cfg.machine.active_recipe}' invalid: {exc}"
+            self.logger.log_event("WARN", "recipe", "RECIPE_INVALID", self.last_error)
+            return self.recipe_mgr.load(self.cfg.machine.active_recipe, cfg=None)
+
+    def add_event_listener(self, cb: Callable[[dict[str, Any]], Awaitable[None] | None]) -> None:
+        self._event_listeners.append(cb)
+
+    def _emit_ws_event(self, event: dict[str, Any]) -> None:
+        for cb in list(self._event_listeners):
+            try:
+                res = cb(event)
+                if asyncio.iscoroutine(res) and self._loop is not None:
+                    self._loop.create_task(res)
+            except Exception:
+                pass
+
+    def _transition(self, target: MachineState, reason: str = "") -> None:
+        if target == self.state:
+            return
+        allowed = ALLOWED_TRANSITIONS.get(self.state, set())
+        if target not in allowed:
+            raise IllegalTransitionError(
+                f"Illegal state transition {self.state.value} -> {target.value}"
+                + (f" ({reason})" if reason else "")
+            )
+        prev = self.state
+        self.state = target
+        if target == MachineState.MANUAL:
+            self.mode_label = "MANUAL"
+        elif target in (
+            MachineState.IDLE,
+            MachineState.RUNNING,
+            MachineState.CYCLE_PAUSE,
+            MachineState.HOMING_REQUIRED,
+        ):
+            self.mode_label = "AUTO"
+        if target == MachineState.HOMING_REQUIRED:
+            self._clear_run_progress(clear_vision=True)
+        self.logger.log_event("INFO", "state_machine", "STATE_CHANGE", f"{prev.value} -> {target.value}: {reason}")
+        self._emit_ws_event({"type": "state", "from": prev.value, "to": target.value, "reason": reason})
+
+    async def start_engine(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self.vision_src.start()
+        await asyncio.gather(self.marlin.connect(), self.grbl.connect())
+        await self.io.refresh_inputs()
+
+        if self.io.inputs.get("estop"):
+            self.last_error = "Hardware Emergency Stop is active"
+            self.alarm_mgr.raise_alarm("ESTOP_ACTIVE", "Booted with hardware E-stop asserted")
+            self._transition(MachineState.ESTOP, "Booted with hardware E-stop asserted")
+        else:
+            self._transition(MachineState.HOMING_REQUIRED, "Startup complete, homing required")
+
+        self._monitor_task = asyncio.create_task(self._telemetry_monitor_loop(), name="machine-monitor")
+
+    async def shutdown(self) -> None:
+        if self._cycle_task and not self._cycle_task.done():
+            self._cycle_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._cycle_task
+        if self._monitor_task and not self._monitor_task.done():
+            self._monitor_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._monitor_task
+        self.vision_src.stop()
+        await asyncio.gather(self.marlin.close(), self.grbl.close())
+        self.logger.close()
+
+    async def _on_controller_disconnect(self, controller_name: str) -> None:
+        msg = f"{controller_name.upper()} serial link lost"
+        code = f"CONTROLLER_LOST_{controller_name.upper()}"
+        self.mark_position_unverified(msg)
+        await self._halt_for_fault(msg, alarm_code=code)
+
+    async def _on_controller_fault(self, fault_code: str, detail: str) -> None:
+        msg = f"{fault_code}: {detail}"
+        self.mark_position_unverified(msg)
+        await self._halt_for_fault(msg, alarm_code=fault_code)
+
+    async def _halt_for_fault(self, reason: str, *, alarm_code: str = "MOVE_TIMEOUT") -> None:
+        self.last_error = reason
+        self.alarm_mgr.raise_alarm(alarm_code, reason)
+        self.logger.log_event("ERROR", "fault", alarm_code, reason)
+        if self._cycle_task and not self._cycle_task.done():
+            self._cycle_task.cancel()
+        with suppress(Exception):
+            await self.marlin.hold()
+        with suppress(Exception):
+            await self.grbl.hold()
+        self._motion_in_flight = False
+        self._reset_step_state()
+        if self.state not in (MachineState.ESTOP, MachineState.ALARM):
+            with suppress(IllegalTransitionError):
+                self._transition(MachineState.ALARM, reason)
+
+    def mark_position_unverified(self, reason: str) -> None:
+        self._position_confidence_lost = True
+        for ax in self.axes_state.values():
+            ax["homed"] = False
+        self.logger.log_event("WARN", "state_machine", "POSITION_UNVERIFIED", reason)
+
+    def all_axes_homed(self) -> bool:
+        return (not self._position_confidence_lost) and all(a["homed"] for a in self.axes_state.values())
+
+    def is_paused(self) -> bool:
+        return self.state == MachineState.PAUSED
+
+    async def _telemetry_monitor_loop(self) -> None:
+        """Continuously updates input sensors, axis positions, alarms, and hardware E-stop state."""
+        while True:
+            try:
+                inputs = await self.io.refresh_inputs()
+
+                if inputs.get("estop"):
+                    if self.state != MachineState.ESTOP:
+                        self.last_error = "Hardware Emergency Stop triggered"
+                        self.alarm_mgr.raise_alarm("ESTOP_ACTIVE", "Physical E-stop loop opened")
+                        self.mark_position_unverified("Hardware E-Stop activated")
+                        if self._cycle_task and not self._cycle_task.done():
+                            self._cycle_task.cancel()
+                        with suppress(Exception):
+                            await self.marlin.hold()
+                        with suppress(Exception):
+                            await self.grbl.hold()
+                        self._transition(MachineState.ESTOP, "Physical E-stop asserted")
+                else:
+                    self.alarm_mgr.clear_code("ESTOP_ACTIVE")
+
+                if self.marlin.status == ConnState.READY:
+                    self.alarm_mgr.clear_code("CONTROLLER_LOST_MARLIN")
+                if self.grbl.status == ConnState.READY:
+                    self.alarm_mgr.clear_code("CONTROLLER_LOST_GRBL")
+                if self.vision_src.status == ConnState.READY:
+                    self.alarm_mgr.clear_code("CAMERA_LOST")
+
+                await self._sync_axes_positions()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            await asyncio.sleep(0.05)
+
+    async def _sync_axes_positions(self) -> None:
+        marlin_pos: dict[str, float] = {}
+        grbl_pos: dict[str, float] = {}
+        if self.marlin.status == ConnState.READY:
+            with suppress(Exception):
+                marlin_pos = await self.marlin.cached_position()
+        if self.grbl.status == ConnState.READY:
+            with suppress(Exception):
+                grbl_pos = await self.grbl.cached_position()
+
+        marlin_moving = self.marlin.is_moving()
+        grbl_moving = self.grbl.is_moving()
+
+        for ax_name, ax_cfg in self.cfg.axes.items():
+            src = marlin_pos if ax_cfg.controller == "marlin" else grbl_pos
+            ctrl = self.marlin if ax_cfg.controller == "marlin" else self.grbl
+            moving = marlin_moving if ax_cfg.controller == "marlin" else grbl_moving
+
+            if ax_cfg.physical_axis.upper() in src:
+                self.axes_state[ax_name]["pos"] = round(float(src[ax_cfg.physical_axis.upper()]), 3)
+            if ctrl.status != ConnState.READY:
+                self.axes_state[ax_name]["state"] = "error"
+            elif moving:
+                self.axes_state[ax_name]["state"] = "moving"
+            else:
+                self.axes_state[ax_name]["state"] = "idle"
+
+    # ------------------------------------------------------------------
+    # Motion helpers shared by SequenceExecutor and Jog Control
+    # ------------------------------------------------------------------
+    async def home_axes(self, logical_axes: list[str] | None = None) -> None:
+        if self.io.inputs.get("estop") or self.state == MachineState.ESTOP:
+            raise CommandRejectedError("Cannot home while hardware E-Stop is active")
+        if self.state not in (MachineState.HOMING_REQUIRED, MachineState.IDLE, MachineState.MANUAL, MachineState.RUNNING):
+            raise IllegalTransitionError(f"Cannot home while in state {self.state.value}")
+
+        target_names = logical_axes or list(self.cfg.axes.keys())
+        marlin_phys: list[str] = []
+        grbl_needed = False
+
+        for name in target_names:
+            if name not in self.cfg.axes:
+                raise CommandRejectedError(f"Unknown axis '{name}'")
+            ax_cfg = self.cfg.axes[name]
+            if ax_cfg.controller == "marlin":
+                marlin_phys.append(ax_cfg.physical_axis.upper())
+            else:
+                grbl_needed = True
+
+        try:
+            tasks = []
+            if marlin_phys:
+                tasks.append(self.marlin.home(marlin_phys))
+            if grbl_needed:
+                tasks.append(self.grbl.home())
+            if tasks:
+                await asyncio.gather(*tasks)
+        except Exception as exc:
+            self.mark_position_unverified(f"Homing failed: {exc}")
+            await self._halt_for_fault(f"Homing failed: {exc}")
+            raise CommandRejectedError(f"Homing failed: {exc}") from exc
+
+        for name in target_names:
+            self.axes_state[name]["homed"] = True
+        if all(a["homed"] for a in self.axes_state.values()):
+            self._position_confidence_lost = False
+            self.last_error = None
+            if self.state == MachineState.HOMING_REQUIRED:
+                self._transition(MachineState.IDLE, "All axes homed")
+
+        await self._sync_axes_positions()
+
+    async def move_logical_axes(
+        self,
+        targets: dict[str, float],
+        feed: float,
+        *,
+        wait: bool = True,
+    ) -> None:
+        if self.io.inputs.get("estop"):
+            raise CommandRejectedError("Motion blocked: E-Stop active")
+
+        marlin_targets: dict[str, float] = {}
+        grbl_targets: dict[str, float] = {}
+        effective_feed = feed
+
+        for ax_name, pos in targets.items():
+            if ax_name not in self.cfg.axes:
+                raise CommandRejectedError(f"Unknown logical axis '{ax_name}'")
+            ax_cfg = self.cfg.axes[ax_name]
+            if not (ax_cfg.min_travel <= pos <= ax_cfg.max_travel):
+                raise CommandRejectedError(
+                    f"Target {ax_name}={pos} exceeds travel limits [{ax_cfg.min_travel}, {ax_cfg.max_travel}]"
+                )
+            effective_feed = max(ax_cfg.speed_limits.min_feed, min(ax_cfg.speed_limits.max_feed, effective_feed))
+            if ax_cfg.controller == "marlin":
+                marlin_targets[ax_cfg.physical_axis.upper()] = pos
+            else:
+                grbl_targets[ax_cfg.physical_axis.upper()] = pos
+
+        self._motion_in_flight = True
+        try:
+            if marlin_targets:
+                await self.marlin.move(marlin_targets, effective_feed)
+            if grbl_targets:
+                await self.grbl.move(grbl_targets, effective_feed)
+            if wait:
+                waiters = []
+                if marlin_targets:
+                    waiters.append(self.marlin.wait_idle())
+                if grbl_targets:
+                    waiters.append(self.grbl.wait_idle())
+                if waiters:
+                    await asyncio.gather(*waiters)
+        finally:
+            self._motion_in_flight = False
+            await self._sync_axes_positions()
+
+    # ------------------------------------------------------------------
+    # Operator Commands (START, PAUSE, RESUME, STOP, RESET, MODE, JOG)
+    # ------------------------------------------------------------------
+    async def cmd_start(self) -> None:
+        if self.io.inputs.get("estop") or self.state == MachineState.ESTOP:
+            raise CommandRejectedError("Cannot start: physical E-Stop is active")
+        if self.state == MachineState.HOMING_REQUIRED or not self.all_axes_homed():
+            raise CommandRejectedError("Cannot start: homing required before automatic cycle")
+        if self.state != MachineState.IDLE:
+            raise IllegalTransitionError(f"Cannot START from state {self.state.value} (must be IDLE)")
+        if self.marlin.status != ConnState.READY or self.grbl.status != ConnState.READY:
+            raise CommandRejectedError("Cannot start: one or more motion controllers are not READY")
+
+        try:
+            self.active_recipe = self.recipe_mgr.load(self.cfg.machine.active_recipe, self.cfg)
+        except Exception as exc:
+            self.last_error = f"Active recipe invalid: {exc}"
+            raise CommandRejectedError(self.last_error) from exc
+
+        self.set_sample_frame(None)
+        self.last_error = None
+        self._running_stop_flag = False
+        self._skip_cycle_pause = False
+        self.cycle_num = 0
+        self._clear_run_progress(clear_vision=True)
+        self._transition(MachineState.RUNNING, f"Started program '{self.active_recipe.name}'")
+        self._cycle_task = asyncio.create_task(self._auto_cycle_loop(), name="auto-cycle")
+
+    async def cmd_pause(self) -> None:
+        if self.state not in (MachineState.RUNNING, MachineState.CYCLE_PAUSE):
+            raise IllegalTransitionError(f"Cannot PAUSE from state {self.state.value}")
+        self._transition(MachineState.PAUSED, "Operator paused cycle")
+        await asyncio.gather(self.marlin.hold(), self.grbl.hold(), return_exceptions=True)
+
+    async def cmd_resume(self) -> None:
+        if self.state == MachineState.CYCLE_PAUSE:
+            self._skip_cycle_pause = True
+            self.pause_remaining_s = 0.0
+            self.pause_total_s = 0.0
+            self._transition(MachineState.RUNNING, "Operator resumed early from cycle pause")
+            return
+        if self.state != MachineState.PAUSED:
+            raise IllegalTransitionError(f"Cannot RESUME from state {self.state.value}")
+        await asyncio.gather(self.marlin.resume(), self.grbl.resume(), return_exceptions=True)
+        self._transition(MachineState.RUNNING, "Operator resumed cycle")
+
+    async def cmd_stop(self) -> None:
+        was_moving = self._motion_in_flight or self.marlin.is_moving() or self.grbl.is_moving()
+        if self.state not in (MachineState.RUNNING, MachineState.PAUSED, MachineState.CYCLE_PAUSE):
+            if not (self.state == MachineState.MANUAL and was_moving):
+                raise IllegalTransitionError(f"Cannot STOP from state {self.state.value}")
+
+        self._running_stop_flag = True
+        self._skip_cycle_pause = True
+
+        if self._cycle_task and not self._cycle_task.done():
+            self._cycle_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._cycle_task
+
+        await asyncio.gather(self.marlin.hold(), self.grbl.hold(), return_exceptions=True)
+        await asyncio.gather(self.marlin.resume(), self.grbl.resume(), return_exceptions=True)
+        for out_name, out_cfg in self.cfg.outputs.items():
+            if out_cfg.kind in ("valve", "mosfet"):
+                with suppress(Exception):
+                    await self.io.set_output(out_name, False)
+
+        self._reset_step_state()
+
+        if was_moving:
+            self.mark_position_unverified("Cycle stopped mid-motion")
+            self._transition(MachineState.HOMING_REQUIRED, "Stopped mid-motion; re-homing required")
+        elif self.state in (MachineState.RUNNING, MachineState.PAUSED, MachineState.CYCLE_PAUSE):
+            self._transition(MachineState.IDLE, "Operator stopped cycle cleanly")
+
+    async def cmd_ack_alarm(self, alarm_id: str | None = None) -> list[dict[str, Any]]:
+        acked = self.alarm_mgr.acknowledge(alarm_id)
+        return [a.to_dict() for a in acked]
+
+    async def cmd_reset(self) -> None:
+        if self.io.inputs.get("estop"):
+            raise CommandRejectedError("Release physical E-Stop button before RESET")
+
+        if self.state in (MachineState.RUNNING, MachineState.PAUSED, MachineState.CYCLE_PAUSE):
+            raise IllegalTransitionError(f"STOP cycle before RESET (current: {self.state.value})")
+
+        if self.state == MachineState.ESTOP:
+            self.alarm_mgr.acknowledge()
+            self.alarm_mgr.clear_code("ESTOP_ACTIVE")
+        elif self.state == MachineState.ALARM and self.alarm_mgr.has_unacked():
+            raise CommandRejectedError("Acknowledge active alarms before RESET")
+
+        self.alarm_mgr.clear_acknowledged()
+        if self.alarm_mgr.has_halting_alarm():
+            raise CommandRejectedError("Active halting fault still present — resolve before RESET")
+
+        self.set_sample_frame(None)
+        self.last_error = None
+        await asyncio.gather(self.marlin.estop_reset(), self.grbl.estop_reset(), return_exceptions=True)
+        self._clear_run_progress(clear_vision=True)
+
+        if self.state in (MachineState.ESTOP, MachineState.ALARM):
+            dest = MachineState.IDLE if self.all_axes_homed() else MachineState.HOMING_REQUIRED
+            self._transition(dest, "Reset complete")
+        elif self.state == MachineState.HOMING_REQUIRED and self.all_axes_homed():
+            self._transition(MachineState.IDLE, "Reset complete")
+
+    async def cmd_set_mode(self, mode: str) -> None:
+        target_mode = mode.strip().upper()
+        if target_mode == "MANUAL":
+            if self.state not in (MachineState.IDLE, MachineState.HOMING_REQUIRED):
+                raise IllegalTransitionError(f"Cannot enter MANUAL while state is {self.state.value}")
+            if self.io.inputs.get("estop"):
+                raise CommandRejectedError("Cannot enter MANUAL while E-Stop is active")
+            self._transition(MachineState.MANUAL, "Entered MANUAL jog mode")
+        elif target_mode == "AUTO":
+            if self.state != MachineState.MANUAL:
+                raise IllegalTransitionError(f"Cannot exit MANUAL from state {self.state.value}")
+            dest = MachineState.IDLE if self.all_axes_homed() else MachineState.HOMING_REQUIRED
+            self._transition(dest, "Exited MANUAL mode to AUTO")
+        else:
+            raise CommandRejectedError(f"Invalid mode '{mode}' (expected AUTO | MANUAL)")
+
+    def _assert_manual_ready(self) -> None:
+        if self.state != MachineState.MANUAL:
+            raise CommandRejectedError(
+                f"Jog controls disabled: machine is in {self.state.value} (enable MANUAL mode first)"
+            )
+        if self.io.inputs.get("estop"):
+            raise CommandRejectedError("Jog controls disabled: physical E-Stop active")
+
+    async def manual_jog(self, axis: str, delta: float, feed: float | None = None) -> dict[str, Any]:
+        self._assert_manual_ready()
+        if axis not in self.cfg.axes:
+            raise CommandRejectedError(f"Unknown axis '{axis}'")
+        ax_cfg = self.cfg.axes[axis]
+        current = float(self.axes_state[axis]["pos"])
+        target = current + float(delta)
+        if not (ax_cfg.min_travel <= target <= ax_cfg.max_travel):
+            raise CommandRejectedError(
+                f"Jog target {target:.2f} {ax_cfg.units} out of bounds [{ax_cfg.min_travel}, {ax_cfg.max_travel}]"
+            )
+        use_feed = float(feed or ax_cfg.home_feed)
+        await self.move_logical_axes({axis: target}, use_feed, wait=True)
+        return {"axis": axis, "pos": self.axes_state[axis]["pos"]}
+
+    async def manual_move_to(self, axis: str, target: float, feed: float | None = None) -> dict[str, Any]:
+        self._assert_manual_ready()
+        if axis not in self.cfg.axes:
+            raise CommandRejectedError(f"Unknown axis '{axis}'")
+        ax_cfg = self.cfg.axes[axis]
+        if not (ax_cfg.min_travel <= target <= ax_cfg.max_travel):
+            raise CommandRejectedError(
+                f"Target {target:.2f} {ax_cfg.units} out of bounds [{ax_cfg.min_travel}, {ax_cfg.max_travel}]"
+            )
+        use_feed = float(feed or ax_cfg.home_feed)
+        await self.move_logical_axes({axis: float(target)}, use_feed, wait=True)
+        return {"axis": axis, "pos": self.axes_state[axis]["pos"]}
+
+    async def manual_output(self, output: str, state: bool | None = None, angle: int | None = None) -> dict[str, Any]:
+        self._assert_manual_ready()
+        if output not in self.cfg.outputs:
+            raise CommandRejectedError(f"Unknown output '{output}'")
+        out_cfg = self.cfg.outputs[output]
+        if out_cfg.kind == "servo" and angle is not None:
+            await self.io.set_servo_angle(output, angle)
+        else:
+            await self.io.set_output(output, bool(state))
+        return {"output": output, "value": self.io.outputs.get(output)}
+
+    # ------------------------------------------------------------------
+    # Vision & Continuous Cycle Loop
+    # ------------------------------------------------------------------
+    def set_sample_frame(self, frame: Any | None) -> None:
+        self._sample_frame = None if frame is None else frame.copy()
+        self._sample_seq += 1
+
+    def get_active_vision_frame(self) -> tuple[Any | None, int]:
+        if self._sample_frame is not None:
+            return self._sample_frame.copy(), -1 - self._sample_seq
+        return self.vision_src.get_latest_frame(), self.vision_src.frame_count
+
+    async def run_vision_inspection(self, *, from_cycle: bool = False) -> dict[str, Any]:
+        if self._sample_frame is not None:
+            frames = [self._sample_frame.copy()]
+        elif isinstance(self.vision_src, SimVisionSource):
+            if from_cycle:
+                self.vision_src.prepare_next_inspection_frame()
+            frame = self.vision_src.get_latest_frame()
+            frames = [frame] if frame is not None else []
+        else:
+            target_n = max(1, int(self.cfg.vision.thresholds.consensus_frames)) if from_cycle else 1
+            frames = []
+            last_seq = -1
+            deadline = time.monotonic() + 0.5
+            while len(frames) < target_n:
+                if self.vision_src.frame_count != last_seq:
+                    f = self.vision_src.get_latest_frame()
+                    if f is not None:
+                        frames.append(f)
+                        last_seq = self.vision_src.frame_count
+                        continue
+                if frames and time.monotonic() >= deadline:
+                    break
+                if not frames and time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(0.025)
+
+        if not frames:
+            raise StepFailure("CAMERA_LOST", "Camera frame unavailable")
+
+        outcomes = []
+        pass_votes = 0
+        fail_votes = 0
+        majority = len(frames) // 2 + 1
+        for frame in frames:
+            out = await asyncio.to_thread(self.vision_pipeline.inspect, frame, self.cfg.vision)
+            outcomes.append(out)
+            if out.verdict == "PASS":
+                pass_votes += 1
+            else:
+                fail_votes += 1
+            if pass_votes >= majority or fail_votes >= majority:
+                break
+
+        verdict = "PASS" if pass_votes > fail_votes else "FAIL"
+        outcome = next((o for o in reversed(outcomes) if o.verdict == verdict), outcomes[-1])
+        outcome.raw_metrics["consensus"] = f"{pass_votes}/{len(outcomes)}"
+        self._inspection_seq += 1
+        images_dir = self.config_mgr.resolve_path(self.cfg.logging.images_dir)
+        _, img_url = await asyncio.to_thread(
+            self.vision_pipeline.save_annotated, outcome, images_dir, self._inspection_seq
+        )
+        self.logger.prune_old_images()
+
+        self.last_vision_verdict = outcome.verdict
+        self.last_vision_image = img_url
+        self.last_vision_checks = [c.to_dict() for c in outcome.checks]
+        self.last_vision_ts = outcome.ts
+        self.last_vision_metrics = dict(outcome.raw_metrics)
+        self.last_vision_debug_line = str(outcome.raw_metrics.get("debug_line") or "")
+
+        summary = outcome.to_summary(img_url)
+        self._emit_ws_event({"type": "vision", "result": summary})
+        return summary
+
+    def refresh_counts(self) -> dict[str, Any]:
+        mode_tag = "sim" if self.sim_mode else "real"
+        stats = self.logger.get_production_stats(mode=mode_tag, since_ts=self._stats_since_ts)
+        self.counts = {
+            "total": stats["total"],
+            "accept": stats["accept"],
+            "reject": stats["reject"],
+            "avg_cycle_time_s": stats["avg_cycle_time_s"],
+            "last_cycle_time_s": stats["last_cycle_time_s"],
+        }
+        return dict(self.counts)
+
+    def load_historical_counts(self) -> dict[str, Any]:
+        self._stats_since_ts = None
+        return self.refresh_counts()
+
+    def clear_sim_counts(self) -> dict[str, Any]:
+        deleted = self.logger.clear_sim_production()
+        self._session_start_ts = time.time()
+        self._stats_since_ts = self._session_start_ts
+        if self.sim_mode:
+            self.counts = {
+                "total": 0,
+                "accept": 0,
+                "reject": 0,
+                "avg_cycle_time_s": 0.0,
+                "last_cycle_time_s": 0.0,
+            }
+            if self.state in (MachineState.HOMING_REQUIRED, MachineState.IDLE):
+                self._clear_run_progress(clear_vision=True)
+        return {"deleted": deleted, "counts": dict(self.counts)}
+
+    def record_completed_cycle(self) -> None:
+        cycle_time = time.monotonic() - self._cycle_started_ts if self._cycle_started_ts else 0.0
+        verdict = self.last_vision_verdict or "PASS"
+        mode_tag = "sim" if self.sim_mode else "real"
+        self.logger.log_production(
+            cycle=self.counts["total"] + 1,
+            batch_cycle=self.cycle_num,
+            verdict=verdict,
+            cycle_time_s=cycle_time,
+            checks=self.last_vision_checks,
+            image_path=self.last_vision_image,
+            mode=mode_tag,
+        )
+        self.refresh_counts()
+        self._emit_ws_event({"type": "production", "counts": self.counts, "verdict": verdict})
+
+    async def _run_cycle_pause(self, duration_s: float) -> None:
+        self.pause_total_s = round(duration_s, 2)
+        self.pause_remaining_s = round(duration_s, 2)
+        remaining = max(0.0, duration_s)
+        while remaining > 0.0 and not self._running_stop_flag and not self._skip_cycle_pause:
+            if self.state == MachineState.PAUSED:
+                await asyncio.sleep(0.05)
+                continue
+            chunk = min(0.05, remaining)
+            await asyncio.sleep(chunk)
+            remaining = max(0.0, remaining - chunk)
+            self.pause_remaining_s = round(remaining, 2)
+        self.pause_remaining_s = 0.0
+        self.pause_total_s = 0.0
+        self._skip_cycle_pause = False
+
+    async def _auto_cycle_loop(self) -> None:
+        """Runs batch cycles (cycle_count with batch_pause_s) until completion, STOP, or fault."""
+        cycle_total = max(1, int(self.active_recipe.cycle_count))
+        try:
+            while not self._running_stop_flag and self.cycle_num < cycle_total:
+                self.cycle_num += 1
+                self.completed_step_ids = []
+                self.step_elapsed_map = {}
+                self._cycle_started_ts = time.monotonic()
+
+                for step in self.active_recipe.steps:
+                    while self.state == MachineState.PAUSED:
+                        await asyncio.sleep(0.05)
+
+                    self.current_step_id = step.id
+                    self.current_step_name = step.name
+                    self.current_subsystem = step.subsystem
+                    self.step_started_ts = time.monotonic()
+
+                    await self.executor.execute_step(step)
+
+                    self.step_elapsed_map[step.id] = round(time.monotonic() - self.step_started_ts, 3)
+                    self.completed_step_ids.append(step.id)
+
+                if self._running_stop_flag or self.cycle_num >= cycle_total:
+                    break
+
+                pause_s = float(self.active_recipe.batch_pause_s)
+                if pause_s > 0.0:
+                    self._skip_cycle_pause = False
+                    self._transition(MachineState.CYCLE_PAUSE, f"Cycle pause ({pause_s:.0f}s)")
+                    await self._run_cycle_pause(pause_s)
+                    if self._running_stop_flag:
+                        break
+                    if self.state == MachineState.CYCLE_PAUSE:
+                        self._transition(
+                            MachineState.RUNNING,
+                            f"Resuming batch ({self.cycle_num + 1}/{cycle_total})",
+                        )
+
+            if not self._running_stop_flag and self.state in (
+                MachineState.RUNNING,
+                MachineState.CYCLE_PAUSE,
+            ):
+                self._reset_step_state()
+                self._transition(MachineState.IDLE, f"Batch complete ({self.cycle_num}/{cycle_total})")
+
+        except asyncio.CancelledError:
+            raise
+        except StepFailure as exc:
+            self.mark_position_unverified(exc.message)
+            await self._halt_for_fault(exc.message, alarm_code=exc.alarm_code)
+        except Exception as exc:
+            self.mark_position_unverified(str(exc))
+            await self._halt_for_fault(str(exc), alarm_code="MOVE_TIMEOUT")
+
+    # ------------------------------------------------------------------
+    # State Snapshot (10 Hz WebSocket Message)
+    # ------------------------------------------------------------------
+    def build_state_snapshot(self) -> dict[str, Any]:
+        cam_stats = self.vision_src.get_stats()
+        marlin_stats = self.marlin.get_stats()
+        grbl_stats = self.grbl.get_stats()
+        return {
+            "t": round(time.time(), 3),
+            "machine": {
+                "name": self.cfg.machine.name,
+                "state": self.state.value,
+                "step_id": self.current_step_id,
+                "step_name": self.current_step_name,
+                "subsystem": self.current_subsystem,
+                "completed_steps": list(self.completed_step_ids),
+                "step_times": dict(self.step_elapsed_map),
+                "step_elapsed_s": (
+                    round(time.monotonic() - self.step_started_ts, 2)
+                    if (self.step_started_ts and self.current_step_id is not None)
+                    else 0.0
+                ),
+                "cycle": self.cycle_num,
+                "cycle_total": int(self.active_recipe.cycle_count),
+                "pause_remaining": self.pause_remaining_s,
+                "pause_total": self.pause_total_s,
+                "mode": self.mode_label,
+                "sim_mode": self.sim_mode,
+                "recipe": self.active_recipe.name,
+                "homed": self.all_axes_homed(),
+                "last_error": self.last_error,
+                "yield_warn_pct": float(self.cfg.machine.yield_warn_pct),
+                "yield_alarm_pct": float(self.cfg.machine.yield_alarm_pct),
+            },
+            "axes": {k: dict(v) for k, v in self.axes_state.items()},
+            "outputs": dict(self.io.outputs),
+            "inputs": dict(self.io.inputs),
+            "controllers": {
+                "marlin": self.marlin.status.value,
+                "grbl": self.grbl.status.value,
+                "camera": self.vision_src.status.value,
+                "details": {
+                    "marlin": marlin_stats,
+                    "grbl": grbl_stats,
+                    "camera": cam_stats,
+                },
+            },
+            "counts": dict(self.counts),
+            "vision": {
+                "last_verdict": self.last_vision_verdict,
+                "last_image": self.last_vision_image,
+                "checks": list(self.last_vision_checks),
+                "last_ts": self.last_vision_ts,
+                "debug_line": self.last_vision_debug_line,
+                "metrics": dict(self.last_vision_metrics),
+                "sample_active": self._sample_frame is not None,
+            },
+            "alarms": self.alarm_mgr.list_active(),
+        }

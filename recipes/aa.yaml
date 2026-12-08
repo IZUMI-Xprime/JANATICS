@@ -1,0 +1,24 @@
+name: aa
+description: Program aa
+ball_count: 7
+steps:
+- id: 1
+  name: Home or delay check
+  subsystem: transfer
+  action: delay
+  params:
+    seconds: 0.2
+  wait: delay
+  timeout: 3.0
+  on_timeout: halt
+- id: 2
+  name: asdf
+  subsystem: dispenser
+  action: move
+  params:
+    axis: dispenser_arm
+    to: 0
+    feed: 3000
+  wait: move_complete
+  timeout: 5.0
+  on_timeout: halt
