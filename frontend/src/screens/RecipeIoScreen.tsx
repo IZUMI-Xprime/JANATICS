@@ -59,18 +59,32 @@ interface DiagnosticsPayload {
   vision_debug_line?: string;
 }
 
+function moveTargets(params: Record<string, unknown> | undefined): Array<{ axis: string; to: number }> {
+  const p = params || {};
+  const axesParam = p.axes;
+  if (axesParam && typeof axesParam === "object" && !Array.isArray(axesParam)) {
+    return Object.entries(axesParam as Record<string, unknown>).map(([axis, to]) => ({
+      axis,
+      to: Number(to),
+    }));
+  }
+  const ax = String(p.axis ?? "");
+  return ax ? [{ axis: ax, to: Number(p.to) }] : [];
+}
+
 function summarizeStepParams(step: RecipeStep, axesCfg?: Record<string, { label: string; units: string }>): string {
   const p = step.params || {};
   switch (step.action) {
     case "move": {
-      const ax = String(p.axis ?? "");
-      const axInfo = axesCfg?.[ax];
-      const unit = axisUnit(axInfo?.units);
+      const targets = moveTargets(p);
+      if (targets.length === 0) return "Move (no target)";
+      const unit = axisUnit(axesCfg?.[targets[0].axis]?.units);
       const feedRaw = Number(p.feed ?? 3000);
-      if (ax) {
-        return `${axInfo?.label ?? ax} -> ${p.to ?? 0} ${unit} @ ${feedToDisplay(feedRaw, unit)} ${speedUnitLabel(unit)}`;
-      }
-      return "Multi-axis move";
+      const parts = targets.map((t) => {
+        const info = axesCfg?.[t.axis];
+        return `${info?.label ?? t.axis} -> ${t.to} ${axisUnit(info?.units)}`;
+      });
+      return `${parts.join(", ")} @ ${feedToDisplay(feedRaw, unit)} ${speedUnitLabel(unit)}`;
     }
     case "valve": {
       const out = String(p.output ?? "");
@@ -230,15 +244,22 @@ export const RecipeIoScreen: React.FC = () => {
       } else if (!(st.timeout > 0)) {
         errs[idx] = "Timeout must be > 0 s";
       } else if (st.action === "move") {
-        const ax = String(st.params?.axis ?? "");
-        const axCfg = config?.axes[ax];
-        const target = Number(st.params?.to);
-        if (!axCfg) errs[idx] = `Unknown axis "${ax}"`;
-        else if (!Number.isFinite(target) || target < axCfg.min_travel || target > axCfg.max_travel) {
-          errs[idx] = `Target out of bounds [${axCfg.min_travel}, ${axCfg.max_travel}]`;
+        const targets = moveTargets(st.params);
+        if (targets.length === 0) {
+          errs[idx] = "Move needs an axis and a target";
         }
-      }
-    });
+        for (const t of targets) {
+          const axCfg = config?.axes[t.axis];
+          if (!axCfg) {
+            errs[idx] = `Unknown axis \"${t.axis}\"`;
+            break;
+          }
+          if (!Number.isFinite(t.to) || t.to < axCfg.min_travel || t.to > axCfg.max_travel) {
+            errs[idx] = `${axCfg.label} target out of bounds [${axCfg.min_travel}, ${axCfg.max_travel}]`;
+            break;
+          }
+        }
+      }    });
     return errs;
   }, [draft, config?.axes]);
 
@@ -434,8 +455,8 @@ export const RecipeIoScreen: React.FC = () => {
               display: "flex",
               flexWrap: "wrap",
               alignItems: "center",
-              gap: "8px",
-              padding: "8px 10px",
+              gap: "6px",
+              padding: "6px 8px",
               overflow: "visible",
             }}
           >
@@ -540,7 +561,7 @@ export const RecipeIoScreen: React.FC = () => {
                 disabled={!isIdle}
                 value={newProgName}
                 onChange={(e) => setNewProgName(e.target.value)}
-                style={{ width: "160px" }}
+                style={{ width: "132px" }}
               />
               <button
                 className="btn-sm"
@@ -575,18 +596,18 @@ export const RecipeIoScreen: React.FC = () => {
             bodyStyle={{ overflowY: "auto" }}
             style={{ flex: 1, minHeight: 0 }}
           >
-            <table className="hmi-table">
+            <table className="hmi-table steps-table">
               <thead>
                 <tr>
-                  <th style={{ width: "32px" }}></th>
-                  <th style={{ width: "38px" }}>#</th>
-                  <th style={{ minWidth: "220px" }}>Step Name</th>
-                  <th style={{ width: "145px" }}>Station</th>
-                  <th style={{ width: "160px" }}>Action</th>
-                  <th>Parameters</th>
-                  <th style={{ width: "86px" }}>Timeout</th>
-                  <th style={{ width: "112px" }}>On Timeout</th>
-                  <th style={{ width: "146px" }}>Row</th>
+                  <th style={{ width: "30px" }}></th>
+                  <th style={{ width: "40px" }}>#</th>
+                  <th style={{ width: "262px" }}>Step Name</th>
+                  <th style={{ width: "152px" }}>Station</th>
+                  <th style={{ width: "122px" }}>Action</th>
+                  <th style={{ minWidth: "160px" }}>Parameters</th>
+                  <th style={{ width: "96px" }}>Timeout</th>
+                  <th style={{ width: "120px" }}>On Timeout</th>
+                  <th style={{ width: "142px" }}>Row</th>
                 </tr>
               </thead>
               <tbody>
@@ -628,7 +649,7 @@ export const RecipeIoScreen: React.FC = () => {
                         }}
                         title="Drag to reorder"
                       >
-                        :::
+                        ⋮⋮
                       </td>
 
                       <td className="mono" style={{ fontWeight: 700, color: isActiveRow ? "var(--info)" : "var(--text-1)" }}>
@@ -677,7 +698,7 @@ export const RecipeIoScreen: React.FC = () => {
                           <select
                             value={step.subsystem}
                             onChange={(e) => updateStep(idx, { subsystem: e.target.value })}
-                            style={{ width: "100%", minHeight: "36px", padding: "3px 6px", fontSize: "14px" }}
+                            style={{ width: "100%", minHeight: "36px", padding: "3px 2px", fontSize: "14px" }}
                           >
                             {SUBSYSTEMS.map((sub) => (
                               <option key={sub} value={sub}>
@@ -709,7 +730,7 @@ export const RecipeIoScreen: React.FC = () => {
                               );
                               updateStep(idx, { action: nextAction, params: nextParams });
                             }}
-                            style={{ width: "100%", minHeight: "36px", padding: "3px 6px", fontSize: "14px" }}
+                            style={{ width: "100%", minHeight: "36px", padding: "3px 2px", fontSize: "14px" }}
                           >
                             {ACTIONS.map((a) => (
                               <option key={a} value={a}>
@@ -742,7 +763,49 @@ export const RecipeIoScreen: React.FC = () => {
                             onClick={(e) => e.stopPropagation()}
                             style={{ display: "flex", flexWrap: "wrap", gap: "6px", alignItems: "center" }}
                           >
-                            {step.action === "move" && (
+                            {step.action === "move" && Boolean(step.params.axes) && typeof step.params.axes === "object" && (
+                              <>
+                                {Object.entries(step.params.axes as Record<string, unknown>).map(([axName, axVal]) => {
+                                  const axInfo = axesEntries.find(([k]) => k === axName)?.[1];
+                                  return (
+                                    <label
+                                      key={axName}
+                                      style={{ display: "flex", gap: "4px", alignItems: "center", fontSize: "13px" }}
+                                    >
+                                      {axInfo?.label ? String(axInfo.label) : axName}
+                                      <input
+                                        type="number"
+                                        value={Number(axVal ?? 0)}
+                                        onChange={(e) =>
+                                          updateStep(idx, {
+                                            params: {
+                                              ...step.params,
+                                              axes: {
+                                                ...(step.params.axes as Record<string, unknown>),
+                                                [axName]: Number(e.target.value),
+                                              },
+                                            },
+                                          })
+                                        }
+                                        className="mono"
+                                        style={{ width: "78px", minHeight: "36px" }}
+                                      />
+                                    </label>
+                                  );
+                                })}
+                                <input
+                                  type="number"
+                                  value={Number(step.params.feed ?? 3000)}
+                                  onChange={(e) =>
+                                    updateStep(idx, { params: { ...step.params, feed: Number(e.target.value) } })
+                                  }
+                                  className="mono"
+                                  style={{ width: "84px", minHeight: "36px" }}
+                                />
+                              </>
+                            )}
+
+                            {step.action === "move" && !step.params.axes && (
                               <>
                                 <select
                                   value={String(step.params.axis ?? "")}
@@ -1004,6 +1067,13 @@ export const RecipeIoScreen: React.FC = () => {
                     </tr>
                   );
                 })}
+                {draft && draft.steps.length === 0 && (
+                  <tr>
+                    <td colSpan={9} style={{ padding: "28px 16px", textAlign: "center", color: "var(--text-1)" }}>
+                      No steps in this program yet. Press <strong>+ Add step</strong> to start.
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
           </Panel>

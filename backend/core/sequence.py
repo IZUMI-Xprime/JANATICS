@@ -14,6 +14,13 @@ if TYPE_CHECKING:
     from backend.core.state_machine import MachineEngine
 
 
+MOVE_MARGIN_S = 3.0
+"""Extra time for acceleration, command latency and the idle poll."""
+
+SERVO_MIN_TIMEOUT_S = 6.0
+"""A servo step can send two M280 commands, each with a 5 s limit."""
+
+
 class StepFailure(RuntimeError):
     """Structured step failure mapped to an alarm code."""
 
@@ -31,18 +38,19 @@ class SequenceExecutor:
 
     async def execute_step(self, step: RecipeStep) -> None:
         policy, max_retries = step.parse_on_timeout()
+        limit_s = self._effective_timeout(step)
         attempts = 0
 
         while True:
             attempts += 1
             try:
-                await asyncio.wait_for(self._run_action(step), timeout=step.timeout)
+                await asyncio.wait_for(self._run_action(step), timeout=limit_s)
                 return
             except asyncio.CancelledError:
                 raise
             except (asyncio.TimeoutError, StepFailure, ControllerError) as exc:
                 alarm_code = self._classify_alarm(step, exc)
-                detail = str(exc) or f"Step {step.id} ({step.name}) timed out after {step.timeout}s"
+                detail = str(exc) or f"Step {step.id} ({step.name}) timed out after {limit_s}s"
 
                 if policy == "retry" and attempts <= max_retries:
                     self.engine.logger.log_event(
@@ -64,6 +72,51 @@ class SequenceExecutor:
                     return
 
                 raise StepFailure(alarm_code, detail) from exc
+
+    def _effective_timeout(self, step: RecipeStep) -> float:
+        """Never let the step limit be shorter than the motion it asks for."""
+        limit_s = float(step.timeout)
+        if step.action == "move":
+            floor = self._move_timeout(step.params)
+        elif step.action == "counter" and step.params.get("return_axis"):
+            floor = self._move_timeout(
+                {
+                    "axis": str(step.params["return_axis"]),
+                    "to": float(step.params.get("return_to", 0.0)),
+                    "feed": float(step.params.get("return_feed", 6000.0)),
+                }
+            )
+        elif step.action == "servo":
+            floor = SERVO_MIN_TIMEOUT_S
+        else:
+            return limit_s
+
+        if floor > limit_s:
+            self.engine.logger.log_event(
+                "INFO",
+                "sequence",
+                "STEP_TIMEOUT_FLOOR",
+                f"Step {step.id} ({step.name}): timeout raised from {limit_s}s "
+                f"to {round(floor, 2)}s to cover the action",
+            )
+            return floor
+        return limit_s
+
+    def _move_timeout(self, params: dict[str, Any]) -> float:
+        targets = extract_move_targets(params)
+        feed = float(params.get("feed", 3000.0))
+        travel_s = 0.0
+        for ax_name, target in targets.items():
+            ax_cfg = self.engine.cfg.axes.get(ax_name)
+            if ax_cfg is None:
+                continue
+            current = float(self.engine.axes_state.get(ax_name, {}).get("pos") or 0.0)
+            axis_feed = max(
+                ax_cfg.speed_limits.min_feed,
+                min(ax_cfg.speed_limits.max_feed, feed),
+            )
+            travel_s = max(travel_s, abs(target - current) / axis_feed * 60.0)
+        return travel_s + MOVE_MARGIN_S
 
     def _classify_alarm(self, step: RecipeStep, exc: BaseException) -> str:
         if isinstance(exc, StepFailure):
@@ -161,16 +214,31 @@ class SequenceExecutor:
                         await self.engine.io.set_output(led_out, False)
 
         elif step.action == "divert":
-            out_name = str(p.get("output", "valve_diverter"))
-            pass_state = bool(p.get("pass_state", False))
-            fail_state = bool(p.get("fail_state", True))
             verdict = self.engine.last_vision_verdict or "FAIL"
-            target_state = pass_state if verdict == "PASS" else fail_state
-            await self.engine.io.set_output(out_name, target_state)
-            await self._interruptible_sleep(float(p.get("dwell_s", 0.3)))
-            # Return diverter back to neutral pass position after dwell
-            if target_state != pass_state:
-                await self.engine.io.set_output(out_name, pass_state)
+            dwell = float(p.get("dwell_s", 0.3))
+            pass_out = p.get("pass_output")
+            fail_out = p.get("fail_output")
+            if pass_out and fail_out:
+                # Two separate cylinders: keep both retracted, then extend only the one for this verdict.
+                for name in (str(pass_out), str(fail_out)):
+                    await self.engine.io.set_output(name, False)
+                chosen = str(pass_out) if verdict == "PASS" else str(fail_out)
+                await self.engine.io.set_output(chosen, True)
+                try:
+                    await self._interruptible_sleep(dwell)
+                finally:
+                    await self.engine.io.set_output(chosen, False)
+                    await self._interruptible_sleep(0.08)
+            else:
+                out_name = str(p.get("output", "valve_diverter"))
+                pass_state = bool(p.get("pass_state", False))
+                fail_state = bool(p.get("fail_state", True))
+                target_state = pass_state if verdict == "PASS" else fail_state
+                await self.engine.io.set_output(out_name, target_state)
+                await self._interruptible_sleep(dwell)
+                # Return diverter back to neutral pass position after dwell
+                if target_state != pass_state:
+                    await self.engine.io.set_output(out_name, pass_state)
 
         elif step.action == "counter":
             return_axis = p.get("return_axis")
