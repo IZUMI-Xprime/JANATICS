@@ -434,3 +434,18 @@ class GrblController(SerialController):
         if not resp.ok:
             raise ControllerError(resp.error or "Failed to read GRBL settings")
         return dict(self._settings)
+
+    async def set_output(self, pin: int, value: bool) -> None:
+        """Valve / MOSFET output on the Mega: M42 P<index> S<0|255>."""
+        if pin < 0:
+            raise ControllerError(f"{self.name} output pin is not configured (pin={pin})")
+        resp = await self.send(f"M42 P{int(pin)} S{255 if value else 0}", timeout=5.0)
+        if not resp.ok:
+            raise ControllerError(resp.error or f"GRBL output M42 P{pin} failed")
+
+    async def set_servo(self, index: int, angle: int) -> None:
+        """Servo angle on the Mega: M280 P<index> S<degrees>."""
+        angle = max(0, min(180, int(angle)))
+        resp = await self.send(f"M280 P{int(index)} S{angle}", timeout=5.0)
+        if not resp.ok:
+            raise ControllerError(resp.error or f"GRBL servo M280 P{index} failed")

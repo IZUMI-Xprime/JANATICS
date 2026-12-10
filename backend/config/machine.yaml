@@ -41,7 +41,8 @@ controllers:
     poll_moving_hz: 10.0
     poll_idle_hz: 2.0
     driver_slots: 7
-    board_model: Arduino Mega 2560 (mega6.ino) - 7-axis step engine over UNO Q USB serial
+    board_model: Arduino Mega 2560 (mega6.ino) - 7-axis step engine over UNO Q USB
+      serial
 axes:
   dispenser_arm:
     label: Ring Dispenser Arm
@@ -91,27 +92,11 @@ axes:
       min_feed: 100.0
       max_feed: 5000.0
     sim_speed_scale: 1.0
-  gripper_x:
-    label: Spacer Gripper X
-    subsystem: gripper
-    controller: grbl
-    physical_axis: A
-    hardware_tag: TBD_MOTOR_SPEC_GRIPPER_X
-    units: mm
-    steps_per_mm: 80.0
-    max_travel: 300.0
-    min_travel: 0.0
-    home_dir: -1
-    home_feed: 2400.0
-    speed_limits:
-      min_feed: 100.0
-      max_feed: 8000.0
-    sim_speed_scale: 1.0
   gripper_y:
     label: Spacer Gripper Y
     subsystem: gripper
     controller: grbl
-    physical_axis: B
+    physical_axis: A
     hardware_tag: TBD_MOTOR_SPEC_GRIPPER_Y
     units: mm
     steps_per_mm: 80.0
@@ -127,7 +112,7 @@ axes:
     label: Spacer Gripper Z
     subsystem: gripper
     controller: grbl
-    physical_axis: C
+    physical_axis: B
     hardware_tag: TBD_MOTOR_SPEC_GRIPPER_Z
     units: mm
     steps_per_mm: 400.0
@@ -139,18 +124,34 @@ axes:
       min_feed: 50.0
       max_feed: 4000.0
     sim_speed_scale: 1.0
-  axis_7:
-    label: Auxiliary Stepper 7 (TBD)
-    subsystem: auxiliary
+  pick_place_arm:
+    label: Pick and Place Arm
+    subsystem: transfer
     controller: grbl
-    physical_axis: U
-    hardware_tag: TBD_MOTOR_SPEC_AXIS_7
-    units: mm
+    physical_axis: C
+    hardware_tag: TBD_MOTOR_SPEC_PICK_PLACE_ARM
+    units: deg
     steps_per_mm: 80.0
-    max_travel: 200.0
+    max_travel: 180.0
     min_travel: 0.0
     home_dir: -1
-    home_feed: 1800.0
+    home_feed: 1200.0
+    speed_limits:
+      min_feed: 100.0
+      max_feed: 4000.0
+    sim_speed_scale: 1.0
+  rail_2_x:
+    label: Second Rail Indexer
+    subsystem: transfer
+    controller: grbl
+    physical_axis: U
+    hardware_tag: TBD_MOTOR_SPEC_RAIL_2
+    units: mm
+    steps_per_mm: 80.0
+    max_travel: 300.0
+    min_travel: 0.0
+    home_dir: -1
+    home_feed: 3000.0
     speed_limits:
       min_feed: 50.0
       max_feed: 6000.0
@@ -160,9 +161,9 @@ outputs:
     label: Inner Ring Lateral Shift Cylinder
     subsystem: inner_shift
     kind: valve
-    controller: marlin
-    pin: -1
-    pin_tag: TBD_MARLIN_PIN_INNER_SHIFT
+    controller: grbl
+    pin: 0
+    pin_tag: MEGA_OUT_D22
     cylinder_spec: TBD_CYLINDER_INNER_SHIFT
     active_high: true
     closed_angle: 0
@@ -172,9 +173,9 @@ outputs:
     label: Spacer Gripper Actuator
     subsystem: gripper
     kind: valve
-    controller: marlin
-    pin: -1
-    pin_tag: TBD_MARLIN_PIN_GRIPPER_JAW
+    controller: grbl
+    pin: 1
+    pin_tag: MEGA_OUT_D23
     cylinder_spec: TBD_ACTUATOR_SPACER_GRIPPER
     active_high: true
     closed_angle: 0
@@ -184,9 +185,9 @@ outputs:
     label: Pneumatic Press Cylinder
     subsystem: press
     kind: valve
-    controller: marlin
-    pin: -1
-    pin_tag: TBD_MARLIN_PIN_PRESS
+    controller: grbl
+    pin: 2
+    pin_tag: MEGA_OUT_D24
     cylinder_spec: TBD_CYLINDER_SPACER_PRESS
     active_high: true
     closed_angle: 0
@@ -196,10 +197,34 @@ outputs:
     label: Accept/Reject Diverter Cylinder
     subsystem: diverter
     kind: valve
-    controller: marlin
-    pin: -1
-    pin_tag: TBD_MARLIN_PIN_DIVERTER
+    controller: grbl
+    pin: 3
+    pin_tag: MEGA_OUT_D25
     cylinder_spec: TBD_CYLINDER_SEGREGATION_DIVERTER
+    active_high: true
+    closed_angle: 0
+    open_angle: 90
+    travel_time_s: 0.3
+  valve_accept_push:
+    label: Accept Cylinder (selected part)
+    subsystem: diverter
+    kind: valve
+    controller: grbl
+    pin: 4
+    pin_tag: MEGA_OUT_D26
+    cylinder_spec: TBD_CYLINDER_ACCEPT_PUSH
+    active_high: true
+    closed_angle: 0
+    open_angle: 90
+    travel_time_s: 0.3
+  valve_reject_push:
+    label: Reject Cylinder (rejected part)
+    subsystem: diverter
+    kind: valve
+    controller: grbl
+    pin: 5
+    pin_tag: MEGA_OUT_D27
+    cylinder_spec: TBD_CYLINDER_REJECT_PUSH
     active_high: true
     closed_angle: 0
     open_angle: 90
@@ -208,9 +233,9 @@ outputs:
     label: Glass-Bed Top Inspection LED
     subsystem: vision
     kind: mosfet
-    controller: marlin
-    pin: -1
-    pin_tag: TBD_MARLIN_PIN_VISION_LED
+    controller: grbl
+    pin: 6
+    pin_tag: MEGA_OUT_D28
     cylinder_spec: TBD_LED_SPEC
     active_high: true
     closed_angle: 0
@@ -220,9 +245,9 @@ outputs:
     label: 7-Ball Release Servo Gate
     subsystem: ball_feed
     kind: servo
-    controller: marlin
+    controller: grbl
     pin: 0
-    pin_tag: TBD_SERVO_INDEX_BALL_GATE
+    pin_tag: MEGA_SERVO_D44
     cylinder_spec: TBD_SERVO_BALL_GATE_SPEC
     active_high: true
     closed_angle: 15
@@ -269,6 +294,9 @@ vision:
     min_crown_area: 3500
     min_presence_edges: 500
     min_angular_uniformity: 0.72
+    consensus_frames: 3
+    min_luma: 25.0
+    max_luma: 235.0
 twin:
   glb_url: /model/machine.glb
   glb_file_status: TBD_FUSION_GLB_EXPORT

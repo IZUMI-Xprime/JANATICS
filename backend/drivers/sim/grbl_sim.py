@@ -32,13 +32,17 @@ class SimGrblController(Controller):
         self._lock = asyncio.Lock()
 
         self._grbl_state: str = "Idle"
-        self._pos: dict[str, float] = {"X": 0.0, "Y": 0.0, "Z": 0.0, "A": 0.0, "B": 0.0, "C": 0.0, "U": 0.0}
+        self._pos: dict[str, float] = {
+            "X": 0.0, "Y": 0.0, "Z": 0.0, "A": 0.0, "B": 0.0, "C": 0.0, "U": 0.0,
+        }
         self._start_pos: dict[str, float] = dict(self._pos)
         self._target_pos: dict[str, float] = dict(self._pos)
         self._move_start_t: float = 0.0
         self._move_duration: float = 0.0
         self._hold_progress: float = 0.0
         self._absolute_mode: bool = True
+        self._digital_out: dict[int, bool] = {}
+        self._servo: dict[int, int] = {}
 
         self._settings: dict[str, str] = {
             "$0": "10 ; Step pulse time, microseconds (TBD)",
@@ -94,7 +98,7 @@ class SimGrblController(Controller):
         self.status = ConnState.READY
         self._grbl_state = "Idle"
         self.last_error = None
-        self._log("SYS", "SIM GRBL Mega connected (mock 6-driver board)")
+        self._log("SYS", "SIM GRBL Mega connected (mock 7-driver board)")
 
     async def close(self) -> None:
         self.status = ConnState.DISCONNECTED
@@ -245,3 +249,11 @@ class SimGrblController(Controller):
         else:
             self._grbl_state = "Idle"
             self.last_error = None
+
+    async def set_output(self, pin: int, value: bool) -> None:
+        self._digital_out[int(pin)] = bool(value)
+        self._log("TX", f"M42 P{pin} S{255 if value else 0}")
+
+    async def set_servo(self, index: int, angle: int) -> None:
+        self._servo[int(index)] = max(0, min(180, int(angle)))
+        self._log("TX", f"M280 P{index} S{self._servo[int(index)]}")

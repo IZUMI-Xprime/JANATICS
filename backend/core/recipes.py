@@ -149,9 +149,17 @@ def validate_recipe_against_machine(recipe: Recipe, cfg: MachineConfig) -> list[
                 errors.append(f"Step {step.id}: unknown input '{in_name}'")
 
         elif step.action == "divert":
-            out_name = p.get("output", "valve_diverter")
-            if out_name not in cfg.outputs:
-                errors.append(f"Step {step.id}: unknown diverter output '{out_name}'")
+            pass_out = p.get("pass_output")
+            fail_out = p.get("fail_output")
+            if pass_out or fail_out:
+                # Two-cylinder mode: each verdict has its own output.
+                for key, name in (("pass_output", pass_out), ("fail_output", fail_out)):
+                    if name and name not in cfg.outputs:
+                        errors.append(f"Step {step.id}: unknown {key} '{name}'")
+            else:
+                out_name = p.get("output", "valve_diverter")
+                if out_name not in cfg.outputs:
+                    errors.append(f"Step {step.id}: unknown diverter output '{out_name}'")
 
     return errors
 
