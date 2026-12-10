@@ -1,0 +1,769 @@
+/* ==========================================================================
+   JANATICS Bearing Cell HMI — Friendly UI theme (v2)
+   Warm, light, rounded operator look. It loads the v1 geometry rules first,
+   then changes the palette, the shapes and the surfaces.
+   The v1 look is kept and can be opened with ?ui=classic
+   ========================================================================== */
+
+@import "./tokens.css";
+
+:root {
+  color-scheme: light;
+
+  --bg-0: #f6f3ed;
+  --bg-1: #ffffff;
+  --bg-2: #f2ede4;
+  --bg-3: #e9e1d4;
+  --border: #e6dfd3;
+  --border-strong: #d3c9b8;
+  --border-edge: #bfb4a1;
+
+  --text-0: #2b3038;
+  --text-1: #5c6470;
+  --text-dim: #8b939f;
+
+  --ok: #1e9e5a;
+  --ok-solid: #1b8b50;
+  --warn: #c97e0a;
+  --warn-solid: #e7a11c;
+  --alarm: #d93b40;
+  --alarm-solid: #cb3439;
+  --info: #2a72d4;
+  --info-solid: #2a72d4;
+  --idle: #9aa3ae;
+
+  --ok-bg: #e6f6ec;
+  --warn-bg: #fdf2de;
+  --alarm-bg: #fceaea;
+  --info-bg: #e9f1fd;
+  --idle-bg: #eff1f4;
+
+  --radius-panel: 18px;
+  --radius-btn: 14px;
+  --radius-tag: 999px;
+  --touch-min: 56px;
+  --gap: 12px;
+
+  --shadow-soft: 0 1px 2px rgba(43, 48, 56, 0.06), 0 10px 24px rgba(43, 48, 56, 0.07);
+}
+
+html,
+body,
+#root {
+  font-size: 17px;
+  line-height: 1.4;
+  background: var(--bg-0);
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+  border: none;
+}
+
+/* ---------- Shell ---------- */
+.hmi-shell {
+  background: var(--bg-0);
+}
+
+.hmi-stage {
+  padding: 0 14px 12px;
+  background: transparent;
+}
+
+.hmi-header-wrap {
+  background: transparent;
+  border-bottom: none;
+}
+
+.sim-edge-line {
+  height: 4px;
+  background: var(--warn);
+}
+
+/* ---------- New friendly header ---------- */
+.fri-header {
+  grid-area: topbar;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 16px 8px;
+  background: transparent;
+  z-index: 30;
+}
+
+.fri-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.fri-logo {
+  width: 42px;
+  height: 42px;
+  border-radius: 14px;
+  display: grid;
+  place-items: center;
+  background: var(--info);
+  color: #ffffff;
+  font-weight: 800;
+  font-size: 20px;
+  flex-shrink: 0;
+}
+
+.fri-brand-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.fri-brand-name {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text-0);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fri-brand-sub {
+  font-size: 13px;
+  color: var(--text-1);
+}
+
+.fri-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.fri-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 42px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-1);
+  color: var(--text-0);
+  font-size: 14px;
+  font-weight: 600;
+  box-shadow: var(--shadow-soft);
+  cursor: pointer;
+}
+
+.fri-chip:hover {
+  border-color: var(--border-strong);
+}
+
+.fri-chip-alarm {
+  border-color: var(--alarm);
+  background: var(--alarm-bg);
+  color: var(--alarm);
+}
+
+.fri-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--ok);
+  flex-shrink: 0;
+}
+
+.fri-dot-idle {
+  background: var(--idle);
+}
+.fri-dot-alarm {
+  background: var(--alarm);
+}
+.fri-dot-warn {
+  background: var(--warn);
+}
+.fri-dot-info {
+  background: var(--info);
+}
+
+/* ---------- Friendly bottom navigation ---------- */
+.hmi-nav {
+  background: var(--bg-1);
+  border-top: 1px solid var(--border);
+  border-radius: 22px 22px 0 0;
+  gap: 6px;
+  padding: 8px 10px 6px;
+  box-shadow: 0 -6px 18px rgba(43, 48, 56, 0.05);
+}
+
+.nav-tab {
+  border-top: none;
+  border-radius: 14px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-1);
+  min-height: 54px;
+}
+
+.nav-tab:active:not(:disabled) {
+  background: var(--bg-2);
+}
+
+.nav-tab.active {
+  border-top: none;
+  background: var(--info-bg);
+  color: var(--info);
+}
+
+.nav-tab.active .nav-dot-badge {
+  background: var(--alarm);
+}
+
+.nav-dot-badge {
+  background: var(--alarm);
+  color: #ffffff;
+  border-radius: 999px;
+  top: 6px;
+}
+
+/* ---------- Action rail ---------- */
+.hmi-actions {
+  background: transparent;
+  border-left: none;
+  padding: 0 14px 12px 0;
+  gap: 10px;
+}
+
+.action-btn {
+  border-radius: 18px;
+  border: none;
+  border-bottom-width: 4px;
+  background: var(--bg-1);
+  color: var(--text-0);
+  box-shadow: var(--shadow-soft);
+  font-size: 15px;
+  height: 78px;
+  min-height: 78px;
+  transition: transform 0.08s ease;
+}
+
+.action-btn.action-primary {
+  height: 104px;
+  min-height: 104px;
+}
+
+.action-btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.action-btn.state-btn-ok {
+  background: var(--ok-solid);
+  border-bottom-color: #14663c;
+  color: #ffffff;
+}
+
+.action-btn.state-btn-warn {
+  background: var(--warn-solid);
+  border-bottom-color: #a86c07;
+  color: #3a2600;
+}
+
+.action-btn.state-btn-alarm {
+  background: var(--alarm-solid);
+  border-bottom-color: #8f1f24;
+  color: #ffffff;
+}
+
+.action-btn.state-btn-info {
+  background: var(--info-solid);
+  border-bottom-color: #1b5aa9;
+  color: #ffffff;
+}
+
+.action-btn:disabled {
+  background: var(--bg-2);
+  color: var(--text-dim);
+  border-bottom-color: var(--border-strong);
+  box-shadow: none;
+  opacity: 1;
+}
+
+.action-block-reason {
+  font-size: 12.5px;
+  color: var(--text-1);
+}
+
+/* ---------- Cards, panels ---------- */
+.panel {
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  box-shadow: var(--shadow-soft);
+  overflow: hidden;
+}
+
+.panel-head {
+  background: transparent;
+  border-bottom: 1px solid var(--border);
+  padding: 0 14px;
+}
+
+.panel-title {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--text-1);
+}
+
+.panel-body {
+  padding: 12px 14px;
+}
+
+/* ---------- Buttons ---------- */
+.btn {
+  border-radius: 14px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-1);
+  color: var(--text-0);
+  min-height: 50px;
+  font-size: 16px;
+  font-weight: 600;
+  box-shadow: none;
+  gap: 8px;
+}
+
+.btn:active:not(:disabled) {
+  background: var(--bg-2);
+}
+
+.btn-sm {
+  min-height: 40px;
+  font-size: 14.5px;
+  border-radius: 12px;
+  padding: 0 12px;
+}
+
+.btn-primary {
+  background: var(--info);
+  border-color: var(--info);
+  color: #ffffff;
+}
+
+.btn-ok {
+  background: var(--ok-solid);
+  border-color: var(--ok-solid);
+  color: #ffffff;
+}
+
+.btn-warn {
+  background: var(--warn-solid);
+  border-color: var(--warn-solid);
+  color: #3a2600;
+}
+
+.btn-alarm {
+  background: var(--alarm-solid);
+  border-color: var(--alarm-solid);
+  color: #ffffff;
+}
+
+.btn:disabled {
+  background: var(--bg-2);
+  border-color: var(--border);
+  color: var(--text-dim);
+  opacity: 1;
+}
+
+.btn-segmented-group {
+  border-radius: 14px;
+  border: 1px solid var(--border-strong);
+  overflow: hidden;
+}
+
+.btn-seg {
+  background: var(--bg-1);
+  min-height: 46px;
+  font-size: 15px;
+  border: none;
+}
+
+.btn-seg.active {
+  background: var(--info);
+  color: #ffffff;
+}
+
+/* ---------- Pills, tags, bars ---------- */
+.state-pill {
+  background: var(--bg-2);
+  color: var(--text-0);
+  border-color: var(--border-strong);
+  padding: 6px 16px;
+  font-size: 15px;
+}
+
+.tag {
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-1);
+  font-size: 13px;
+  padding: 4px 10px;
+}
+
+.tag-ok {
+  background: var(--ok-bg);
+  border-color: var(--ok);
+  color: var(--ok);
+}
+.tag-warn {
+  background: var(--warn-bg);
+  border-color: var(--warn);
+  color: var(--warn);
+}
+.tag-alarm {
+  background: var(--alarm-bg);
+  border-color: var(--alarm);
+  color: var(--alarm);
+}
+.tag-info {
+  background: var(--info-bg);
+  border-color: var(--info);
+  color: var(--info);
+}
+
+.tag-sim-loud {
+  background: var(--warn-solid);
+  border-color: var(--warn);
+  color: #3a2600;
+}
+
+.tag-estop-loud {
+  background: var(--alarm-solid);
+  border-color: var(--alarm);
+  color: #ffffff;
+}
+
+.bar-track {
+  background: var(--bg-2);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.bar-fill {
+  border-radius: 999px;
+}
+
+.notice-bar {
+  border-radius: 14px;
+  padding: 10px 14px;
+  font-size: 15px;
+}
+
+.hmi-table th {
+  background: var(--bg-2);
+  color: var(--text-1);
+  font-size: 14px;
+  border-bottom: 1px solid var(--border-strong);
+}
+
+.hmi-table td {
+  border-bottom: 1px solid var(--border);
+  font-size: 15px;
+}
+
+/* ---------- Footer buttons in the classic header ---------- */
+.ctrl-led-btn,
+.bell-btn {
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-1);
+  color: var(--text-1);
+  min-height: 34px;
+}
+
+.ctrl-led-btn.ctrl-bad {
+  border-color: var(--alarm);
+  background: var(--alarm-bg);
+  color: var(--alarm);
+}
+
+/* ---------- Forms ---------- */
+input,
+select,
+textarea {
+  font-family: var(--font-sans);
+  font-size: 16px;
+  color: var(--text-0);
+  background: #ffffff;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  padding: 8px 10px;
+  min-height: 44px;
+}
+
+input:focus,
+select:focus,
+textarea:focus {
+  outline: 2px solid var(--info);
+  outline-offset: 1px;
+}
+
+input[type="range"] {
+  min-height: 28px;
+  border: none;
+  padding: 0;
+  background: transparent;
+}
+
+/* ---------- Friendly home page ---------- */
+.fri-page {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr);
+  gap: var(--gap);
+  min-height: 0;
+  height: 100%;
+}
+
+.fri-hero {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding: 18px 20px;
+  border-radius: var(--radius-panel);
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-soft);
+}
+
+.fri-hero-main {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-width: 0;
+}
+
+.fri-hero-badge {
+  width: 60px;
+  height: 60px;
+  border-radius: 20px;
+  display: grid;
+  place-items: center;
+  font-size: 26px;
+  font-weight: 800;
+  color: #ffffff;
+  background: var(--idle);
+  flex-shrink: 0;
+}
+
+.fri-hero-badge.ok {
+  background: var(--ok);
+}
+.fri-hero-badge.warn {
+  background: var(--warn);
+  color: #3a2600;
+}
+.fri-hero-badge.alarm {
+  background: var(--alarm);
+}
+.fri-hero-badge.info {
+  background: var(--info);
+}
+
+.fri-hero-title {
+  font-size: 25px;
+  font-weight: 800;
+  color: var(--text-0);
+  line-height: 1.15;
+}
+
+.fri-hero-hint {
+  font-size: 15px;
+  color: var(--text-1);
+  margin-top: 4px;
+}
+
+.fri-hero-stat {
+  text-align: right;
+  font-size: 14px;
+  color: var(--text-1);
+}
+
+.fri-tiles {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--gap);
+}
+
+.fri-tile {
+  padding: 14px 16px;
+  border-radius: var(--radius-panel);
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-soft);
+}
+
+.fri-tile-label {
+  font-size: 14px;
+  color: var(--text-1);
+}
+
+.fri-tile-val {
+  font-size: 30px;
+  font-weight: 800;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-0);
+}
+
+.fri-tile-val.ok {
+  color: var(--ok);
+}
+.fri-tile-val.alarm {
+  color: var(--alarm);
+}
+
+.fri-tile-sub {
+  font-size: 13px;
+  color: var(--text-dim);
+}
+
+.fri-twin {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.fri-twin > .panel-body {
+  padding: 0;
+}
+
+.fri-help {
+  padding: 14px 16px;
+  border-radius: var(--radius-panel);
+  background: var(--info-bg);
+  border: 1px solid #c7dcfa;
+  color: #1c4f95;
+  font-size: 15px;
+}
+
+@media (max-width: 1100px) {
+  .fri-tiles {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .fri-hero-title {
+    font-size: 21px;
+  }
+}
+
+/* ---------- Home: big machine view on the left, numbers on the right ---------- */
+.fri-page {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.fri-home-body {
+  display: grid;
+  grid-template-columns: minmax(0, 2.4fr) minmax(250px, 1fr);
+  gap: var(--gap);
+  min-height: 0;
+  overflow: hidden;
+}
+
+.fri-home-side {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.fri-tiles {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.fri-home-side .fri-tile {
+  padding: 10px 12px;
+}
+
+.fri-home-side .fri-tile-val {
+  font-size: 26px;
+}
+
+.fri-card {
+  padding: 12px 14px;
+  border-radius: var(--radius-panel);
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-soft);
+}
+
+.fri-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.fri-card-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-1);
+}
+
+.fri-card-line {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 15px;
+  color: var(--text-0);
+}
+
+@media (max-width: 1100px) {
+  .fri-home-body {
+    grid-template-columns: minmax(0, 1fr);
+    overflow-y: auto;
+  }
+  .fri-home-side {
+    overflow: visible;
+  }
+  .fri-twin {
+    min-height: 380px;
+  }
+}
+
+/* ---------- Programs table: keep every column inside the panel ---------- */
+.steps-table {
+  table-layout: fixed;
+  width: 100%;
+}
+
+.steps-table th,
+.steps-table td {
+  overflow: hidden;
+  word-wrap: break-word;
+}
+
+.steps-table th {
+  font-size: 13px;
+  line-height: 1.25;
+  padding: 6px 8px;
+  white-space: nowrap;
+}
+
+.steps-table td {
+  padding: 6px 8px;
+  vertical-align: middle;
+}
+
+.steps-table td:first-child {
+  white-space: nowrap;
+  text-align: center;
+}

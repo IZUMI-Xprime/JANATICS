@@ -10,7 +10,7 @@ export const SvgTwin: React.FC<SvgTwinProps> = memo(({ pose, unhomed = false }) 
   const xPos = unhomed ? 0 : pose.axes.transfer_x ?? 0;
   const shuttleSvgX = 65 + Math.min(540, Math.max(0, (xPos / 620) * 540));
   const dispDeg = unhomed ? 0 : pose.axes.dispenser_arm ?? 0;
-  const gx = 240 + ((unhomed ? 0 : pose.axes.gripper_x ?? 0) / 300) * 200;
+  const gx = 240 + ((unhomed ? 0 : pose.axes.transfer_x ?? 0) / 620) * 200;
   const gy = 80 + ((unhomed ? 0 : pose.axes.gripper_y ?? 0) / 250) * 180;
   const gz = unhomed ? 0 : pose.axes.gripper_z ?? 0;
 

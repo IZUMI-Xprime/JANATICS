@@ -13,7 +13,8 @@
     "@fontsource/jetbrains-mono": "^5.1.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "three": "^0.175.0"
+    "three": "^0.175.0",
+    "urdf-loader": "^0.13.1"
   },
   "devDependencies": {
     "@types/react": "^19.0.0",

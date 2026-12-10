@@ -12,7 +12,6 @@ function computeScrubPose(progressPct: number): TwinPose {
     dispenser_arm: 0,
     transfer_x: 0,
     ball_distancer: 0,
-    gripper_x: 0,
     gripper_y: 0,
     gripper_z: 0,
   };
@@ -41,7 +40,6 @@ function computeScrubPose(progressPct: number): TwinPose {
     activeSubsystem = "gripper";
     axes.transfer_x = 265;
     const f = (p - 50) / 20;
-    axes.gripper_x = 40 + f * 145;
     axes.gripper_y = 35 + f * 85;
     axes.gripper_z = Math.sin(f * Math.PI) * 65;
   } else if (p < 85) {
@@ -73,7 +71,7 @@ export const DigitalTwin: React.FC = memo(() => {
     setSimScrubProgress,
   } = useHmi();
 
-  const [modelSource, setModelSource] = useState<"placeholder" | "glb">("placeholder");
+  const [modelSource, setModelSource] = useState<"urdf" | "placeholder">("placeholder");
   const [glbDismissed, setGlbDismissed] = useState(false);
 
   const livePose: TwinPose = useMemo(() => {
@@ -140,7 +138,7 @@ export const DigitalTwin: React.FC = memo(() => {
             color: "var(--text-1)",
           }}
         >
-          <span>Procedural cell twin active (CAD assembly model pending)</span>
+          <span>CAD model not loaded — check that /model/janatics/janatics.urdf is deployed</span>
           <button
             className="btn-sm"
             style={{ minHeight: "24px", padding: "0 8px", fontSize: "12px" }}
@@ -212,8 +210,8 @@ export const DigitalTwin: React.FC = memo(() => {
           </span>
           <span className="mono" style={{ fontSize: "14px", color: unhomed ? "var(--text-dim)" : "var(--text-0)" }}>
             {unhomed
-              ? "Transfer ? mm · Gripper ?/?/?"
-              : `Transfer ${(pose.axes.transfer_x ?? 0).toFixed(1)} mm · Gripper ${(pose.axes.gripper_x ?? 0).toFixed(0)}/${(pose.axes.gripper_y ?? 0).toFixed(0)}/${(pose.axes.gripper_z ?? 0).toFixed(0)}`}
+              ? "Transfer ? mm · Gripper ?/?"
+              : `Transfer ${(pose.axes.transfer_x ?? 0).toFixed(1)} mm · Gripper ${(pose.axes.gripper_y ?? 0).toFixed(0)}/${(pose.axes.gripper_z ?? 0).toFixed(0)}`}
           </span>
         </div>
       )}

@@ -1,0 +1,178 @@
+<?xml version="1.0" ?>
+<robot name="janatics" xmlns:xacro="http://www.ros.org/wiki/xacro">
+
+
+
+
+<link name="base_link">
+  <visual>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <geometry>
+      <mesh filename="meshes/base_link.stl" scale="0.001 0.001 0.001"/>
+    </geometry>
+    <material name="silver"/>
+  </visual>
+</link>
+
+<link name="rail1_1">
+  <visual>
+    <origin xyz="-0.05 -0.050183 -0.0425" rpy="0 0 0"/>
+    <geometry>
+      <mesh filename="meshes/rail1_1.stl" scale="0.001 0.001 0.001"/>
+    </geometry>
+    <material name="silver"/>
+  </visual>
+</link>
+
+<link name="x__axis_1">
+  <visual>
+    <origin xyz="-0.407672 -0.010931 -0.329347" rpy="0 0 0"/>
+    <geometry>
+      <mesh filename="meshes/x__axis_1.stl" scale="0.001 0.001 0.001"/>
+    </geometry>
+    <material name="silver"/>
+  </visual>
+</link>
+
+<link name="y_axis_1">
+  <visual>
+    <origin xyz="-0.392672 -0.284431 -0.353919" rpy="0 0 0"/>
+    <geometry>
+      <mesh filename="meshes/y_axis_1.stl" scale="0.001 0.001 0.001"/>
+    </geometry>
+    <material name="silver"/>
+  </visual>
+</link>
+
+<link name="press_1">
+  <visual>
+    <origin xyz="-0.47 -0.1 -0.207994" rpy="0 0 0"/>
+    <geometry>
+      <mesh filename="meshes/press_1.stl" scale="0.001 0.001 0.001"/>
+    </geometry>
+    <material name="silver"/>
+  </visual>
+</link>
+
+<link name="switch_1">
+  <visual>
+    <origin xyz="-0.633 -0.250092 -0.146" rpy="0 0 0"/>
+    <geometry>
+      <mesh filename="meshes/switch_1.stl" scale="0.001 0.001 0.001"/>
+    </geometry>
+    <material name="silver"/>
+  </visual>
+</link>
+
+<link name="switch_pick_1">
+  <visual>
+    <origin xyz="-0.578 -0.1 -0.15" rpy="0 0 0"/>
+    <geometry>
+      <mesh filename="meshes/switch_pick_1.stl" scale="0.001 0.001 0.001"/>
+    </geometry>
+    <material name="silver"/>
+  </visual>
+</link>
+
+<link name="rail_2_1">
+  <visual>
+    <origin xyz="-0.05 -0.350183 -0.0425" rpy="0 0 0"/>
+    <geometry>
+      <mesh filename="meshes/rail_2_1.stl" scale="0.001 0.001 0.001"/>
+    </geometry>
+    <material name="silver"/>
+  </visual>
+</link>
+
+<link name="correct_1">
+  <visual>
+    <origin xyz="-0.200424 -0.334851 -0.147508" rpy="0 0 0"/>
+    <geometry>
+      <mesh filename="meshes/correct_1.stl" scale="0.001 0.001 0.001"/>
+    </geometry>
+    <material name="silver"/>
+  </visual>
+</link>
+
+<link name="fault_1">
+  <visual>
+    <origin xyz="-0.115424 -0.334851 -0.147508" rpy="0 0 0"/>
+    <geometry>
+      <mesh filename="meshes/fault_1.stl" scale="0.001 0.001 0.001"/>
+    </geometry>
+    <material name="silver"/>
+  </visual>
+</link>
+
+<joint name="Slider 44" type="prismatic">
+  <origin xyz="0.05 0.050183 0.0425" rpy="0 0 0"/>
+  <parent link="base_link"/>
+  <child link="rail1_1"/>
+  <axis xyz="-1.0 0.0 0.0"/>
+  <limit upper="0.035" lower="-0.415" effort="100" velocity="100"/>
+</joint>
+
+<joint name="Slider 45" type="prismatic">
+  <origin xyz="0.407672 0.010931 0.329347" rpy="0 0 0"/>
+  <parent link="base_link"/>
+  <child link="x__axis_1"/>
+  <axis xyz="0.0 0.0 1.0"/>
+  <limit upper="-0.03" lower="-0.19" effort="100" velocity="100"/>
+</joint>
+
+<joint name="Slider 46" type="prismatic">
+  <origin xyz="-0.015 0.2735 0.024572" rpy="0 0 0"/>
+  <parent link="x__axis_1"/>
+  <child link="y_axis_1"/>
+  <axis xyz="0.0 1.0 0.0"/>
+  <limit upper="-0.02" lower="-0.19" effort="100" velocity="100"/>
+</joint>
+
+<joint name="Slider 47" type="prismatic">
+  <origin xyz="0.47 0.1 0.207994" rpy="0 0 0"/>
+  <parent link="base_link"/>
+  <child link="press_1"/>
+  <axis xyz="-0.0 0.0 1.0"/>
+  <limit upper="0.0" lower="-0.025" effort="100" velocity="100"/>
+</joint>
+
+<joint name="Revolute 48" type="revolute">
+  <origin xyz="0.633 0.250092 0.146" rpy="0 0 0"/>
+  <parent link="base_link"/>
+  <child link="switch_1"/>
+  <axis xyz="-1.0 -0.0 -0.0"/>
+  <limit upper="3.141593" lower="-0.087266" effort="100" velocity="100"/>
+</joint>
+
+<joint name="Revolute 49" type="continuous">
+  <origin xyz="-0.055 -0.150092 0.004" rpy="0 0 0"/>
+  <parent link="switch_1"/>
+  <child link="switch_pick_1"/>
+  <axis xyz="-1.0 -0.0 -0.0"/>
+</joint>
+
+<joint name="Slider 50" type="prismatic">
+  <origin xyz="0.05 0.350183 0.0425" rpy="0 0 0"/>
+  <parent link="base_link"/>
+  <child link="rail_2_1"/>
+  <axis xyz="-1.0 0.0 0.0"/>
+  <limit upper="0.01" lower="-0.425" effort="100" velocity="100"/>
+</joint>
+
+<joint name="Slider 51" type="prismatic">
+  <origin xyz="0.200424 0.334851 0.147508" rpy="0 0 0"/>
+  <parent link="base_link"/>
+  <child link="correct_1"/>
+  <axis xyz="-0.0 -1.0 0.0"/>
+  <limit upper="0.075" lower="0.0" effort="100" velocity="100"/>
+</joint>
+
+<joint name="Slider 52" type="prismatic">
+  <origin xyz="0.115424 0.334851 0.147508" rpy="0 0 0"/>
+  <parent link="base_link"/>
+  <child link="fault_1"/>
+  <axis xyz="-0.0 -1.0 -0.0"/>
+  <limit upper="0.075" lower="0.0" effort="100" velocity="100"/>
+</joint>
+
+</robot>

@@ -11,6 +11,8 @@ const ACTUATOR_LIST = [
   { key: "valve_press", label: "Press", subsystem: "press", onTxt: "Down", offTxt: "Up" },
   { key: "inspection_led", label: "Bed Light", subsystem: "vision", onTxt: "On", offTxt: "Off" },
   { key: "valve_diverter", label: "Diverter", subsystem: "diverter", onTxt: "Reject", offTxt: "Accept" },
+  { key: "valve_accept_push", label: "Accept Cylinder", subsystem: "diverter", onTxt: "Pushed", offTxt: "Home" },
+  { key: "valve_reject_push", label: "Reject Cylinder", subsystem: "diverter", onTxt: "Pushed", offTxt: "Home" },
 ];
 
 export const OverviewScreen: React.FC = () => {

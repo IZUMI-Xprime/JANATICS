@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
-import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import URDFLoader from "urdf-loader";
 import { MachineConfigData } from "../store/hmiStore";
 import { isSoftwareWebGL } from "../utils/format";
 
@@ -15,212 +15,73 @@ interface ThreeTwinProps {
   pose: TwinPose;
   config: MachineConfigData | null;
   unhomed?: boolean;
-  onModelSourceChange?: (src: "placeholder" | "glb") => void;
+  onModelSourceChange?: (src: "urdf" | "placeholder") => void;
 }
 
-interface NodeAnimRef {
-  obj: THREE.Object3D;
-  basePos: THREE.Vector3;
-  baseRot: THREE.Euler;
-}
-
-const ACTUATOR_DEFAULTS: Record<string, { travel: number; dir: number[]; rotary?: boolean }> = {
-  valve_inner_shift: { travel: 0.035, dir: [0, 0, 1] },
-  valve_press: { travel: 0.055, dir: [0, -1, 0] },
-  valve_diverter: { travel: 0.65, dir: [0, 1, 0], rotary: true },
-  servo_ball_gate: { travel: 1.1, dir: [0, 1, 0], rotary: true },
-};
-
-const STATION_ANCHORS: { sub: string; label: string; world: [number, number, number] }[] = [
-  { sub: "dispenser", label: "Dispenser", world: [-0.25, 0.14, -0.14] },
-  { sub: "transfer", label: "Transfer", world: [-0.12, 0.05, 0.08] },
-  { sub: "ball_feed", label: "Ball feed", world: [-0.045, 0.16, -0.05] },
-  { sub: "gripper", label: "Gripper", world: [0.03, 0.21, -0.18] },
-  { sub: "press", label: "Press", world: [0.10, 0.17, 0.08] },
-  { sub: "vision", label: "Camera", world: [0.23, 0.15, 0.03] },
-  { sub: "diverter", label: "Diverter", world: [0.31, 0.06, 0.03] },
+/**
+ * Real cell model, built from the SolidWorks export in `urdf/janatics_description`
+ * (converted to `public/model/janatics/janatics.urdf`). The CAD assembly has 9
+ * joints; this table maps the HMI axes onto the ones that exist.
+ *
+ * Joint value 0 is the position the CAD was drawn in, so every axis is anchored
+ * there: axis = 0 keeps the model exactly as designed (nothing drifts or floats
+ * while the machine is unhomed) and travel runs from 0 to the joint limit.
+ */
+const LINEAR_MAP: {
+  joints: string[]; // one HMI axis can drive more than one CAD joint
+  axis: string;
+  j1: number; // joint value at axis = max_travel (0 = CAD position)
+  fallbackTravel: number;
+}[] = [
+  // Rail 1 of the transfer (the shuttle rail)
+  { joints: ["Slider 44"], axis: "transfer_x", j1: -0.415, fallbackTravel: 620 },
+  // Rail 2 only starts after the pick and place arm has dropped the part
+  { joints: ["Slider 50"], axis: "rail_2_x", j1: -0.425, fallbackTravel: 300 },
+  // Vertical carriage over the gripper (limits -0.19 .. -0.03 on Z)
+  { joints: ["Slider 45"], axis: "gripper_z", j1: -0.19, fallbackTravel: 120 },
+  // Cross carriage of the gripper (limits -0.19 .. -0.02 on Y)
+  { joints: ["Slider 46"], axis: "gripper_y", j1: -0.19, fallbackTravel: 250 },
 ];
 
-function buildProceduralCell(scene: THREE.Scene): {
-  nodes: Record<string, NodeAnimRef>;
-  subsystems: Record<string, THREE.MeshStandardMaterial[]>;
-  movingMats: THREE.MeshStandardMaterial[];
-  ledMaterial: THREE.MeshStandardMaterial;
-} {
-  const nodes: Record<string, NodeAnimRef> = {};
-  const subsystems: Record<string, THREE.MeshStandardMaterial[]> = {};
-  const movingMats: THREE.MeshStandardMaterial[] = [];
+// Accept / Reject cylinders at the end of the line (correct_1, fault_1)
+// Joint 0 puts the pusher plate at the outer edge of the station, so it reads as
+// extended. The retracted pose is the other end of the 75 mm stroke (joint 0.075),
+// and the push moves the plate from there out to joint 0.
+const DIVERTER_JOINTS = { pass: "Slider 51", fail: "Slider 52", home: 0.075, push: 0.0 };
 
-  const regSub = (sub: string, mat: THREE.MeshStandardMaterial, isMovingPart = true) => {
-    mat.transparent = true;
-    if (!subsystems[sub]) subsystems[sub] = [];
-    subsystems[sub].push(mat);
-    if (isMovingPart) movingMats.push(mat);
-    return mat;
-  };
-  const regNode = (name: string, obj: THREE.Object3D) => {
-    obj.name = name;
-    nodes[name] = { obj, basePos: obj.position.clone(), baseRot: obj.rotation.clone() };
-  };
+// The CAD has two revolute joints. The upper one is the pick and place arm that
+// swings 180 degrees to drop the bearing on the second rail. The pick head hangs
+// on it through a pulley belt, so it turns the other way and the gripper always
+// faces down. No motor drives the head; it follows the arm.
+const ROTARY_MAP: { joint: string; axis: string; degMax: number }[] = [
+  { joint: "Revolute 48", axis: "pick_place_arm", degMax: 180 },
+];
 
-  // Base frame: 700 x 500 mm (0.70 x 0.50 m) brushed dark slate bed
-  const bedGeo = new THREE.BoxGeometry(0.70, 0.02, 0.50);
-  const bedMat = new THREE.MeshStandardMaterial({ color: 0x2b3440, roughness: 0.55, metalness: 0.35 });
-  const bed = new THREE.Mesh(bedGeo, bedMat);
-  bed.position.set(0, -0.01, 0);
-  scene.add(bed);
+// Pulley joint of the pick head: it turns against the arm to keep the jaw vertical.
+// The joint sits on the head's top mount, so the head hangs from the arm end and turns in place.
+const PULLEY_JOINT = "Revolute 49";
 
-  const grid = new THREE.GridHelper(0.7, 14, 0x4b5c70, 0x34404e);
-  grid.position.y = 0.001;
-  scene.add(grid);
+// Pneumatic press ram: it waits above the shuttle and punches down onto the
+// moving rail (CAD joint 0 is the top of the stroke, -0.025 m is the rail top).
+const PRESS_JOINT = { joint: "Slider 47", up: 0.0, down: -0.025 };
 
-  // 1. Dispenser
-  const dispMat = regSub("dispenser", new THREE.MeshStandardMaterial({ color: 0x6f87a1, metalness: 0.45, roughness: 0.4 }));
-  const magOuter = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.032, 0.14, 24), dispMat);
-  magOuter.position.set(-0.28, 0.07, -0.14);
-  scene.add(magOuter);
+// Link -> subsystem, so the active station can light up on the real model.
+const LINK_SUBSYSTEM: Record<string, string[]> = {
+  base_link: [],
+  rail1_1: ["transfer"],
+  rail_2_1: ["transfer"],
+  x__axis_1: ["gripper"],
+  y_axis_1: ["gripper"],
+  press_1: ["press"],
+  switch_1: ["dispenser", "ball_feed", "distancer"],
+  switch_pick_1: ["dispenser", "ball_feed"],
+  correct_1: ["diverter", "vision"],
+  fault_1: ["diverter", "vision"],
+};
 
-  const magInner = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.022, 0.14, 24), dispMat);
-  magInner.position.set(-0.21, 0.07, -0.14);
-  scene.add(magInner);
-
-  const armPivot = new THREE.Group();
-  armPivot.position.set(-0.25, 0.03, -0.04);
-  const armBar = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.018, 0.026), dispMat);
-  armBar.position.set(0.04, 0, 0);
-  armPivot.add(armBar);
-  scene.add(armPivot);
-  regNode("dispenser_arm", armPivot);
-
-  // 2. Transfer rail & shuttle
-  const transMat = regSub("transfer", new THREE.MeshStandardMaterial({ color: 0x8ea4ba, metalness: 0.55, roughness: 0.35 }));
-  const rail = new THREE.Mesh(new THREE.BoxGeometry(0.64, 0.014, 0.055), new THREE.MeshStandardMaterial({ color: 0x455362, metalness: 0.4 }));
-  rail.position.set(0, 0.008, 0.03);
-  scene.add(rail);
-
-  const shuttle = new THREE.Group();
-  shuttle.position.set(-0.31, 0.025, 0.03);
-  const shuttleBlock = new THREE.Mesh(new THREE.BoxGeometry(0.065, 0.02, 0.065), transMat);
-  shuttle.add(shuttleBlock);
-  const ringCarrier = new THREE.Mesh(new THREE.TorusGeometry(0.018, 0.005, 10, 24), transMat);
-  ringCarrier.rotation.x = Math.PI / 2;
-  ringCarrier.position.y = 0.014;
-  shuttle.add(ringCarrier);
-  scene.add(shuttle);
-  regNode("transfer_x", shuttle);
-
-  // 3. Inner shift cylinder
-  const shiftMat = regSub("inner_shift", new THREE.MeshStandardMaterial({ color: 0x4294f0, roughness: 0.35 }));
-  const shiftBody = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.03, 0.05), new THREE.MeshStandardMaterial({ color: 0x3b4856 }));
-  shiftBody.position.set(-0.175, 0.025, -0.06);
-  scene.add(shiftBody);
-  const shiftRod = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, 0.05, 12), shiftMat);
-  shiftRod.rotation.x = Math.PI / 2;
-  shiftRod.position.set(-0.175, 0.025, -0.025);
-  scene.add(shiftRod);
-  regNode("valve_inner_shift", shiftRod);
-
-  // 4. 7-Ball servo gate & distancer
-  const ballMat = regSub("ball_feed", new THREE.MeshStandardMaterial({ color: 0xaab7c4, metalness: 0.6, roughness: 0.3 }));
-  const hopper = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.014, 0.11, 18), ballMat);
-  hopper.position.set(-0.045, 0.11, -0.05);
-  scene.add(hopper);
-
-  const gatePivot = new THREE.Group();
-  gatePivot.position.set(-0.045, 0.055, -0.02);
-  const gateBlade = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.008, 0.02), ballMat);
-  gateBlade.position.set(0.018, 0, 0);
-  gatePivot.add(gateBlade);
-  scene.add(gatePivot);
-  regNode("servo_ball_gate", gatePivot);
-
-  const distMat = regSub("distancer", new THREE.MeshStandardMaterial({ color: 0x56a3eb, roughness: 0.35 }));
-  const distPivot = new THREE.Group();
-  distPivot.position.set(-0.045, 0.06, 0.11);
-  const distHead = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.022, 0.016, 7), distMat);
-  distPivot.add(distHead);
-  scene.add(distPivot);
-  regNode("ball_distancer", distPivot);
-
-  // 5. Cartesian Spacer Gripper
-  const gripMat = regSub("gripper", new THREE.MeshStandardMaterial({ color: 0x8ea3b8, metalness: 0.45, roughness: 0.35 }));
-  const gantryPostL = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.18, 0.02), new THREE.MeshStandardMaterial({ color: 0x455464 }));
-  gantryPostL.position.set(-0.12, 0.09, -0.18);
-  const gantryPostR = gantryPostL.clone();
-  gantryPostR.position.set(0.18, 0.09, -0.18);
-  scene.add(gantryPostL, gantryPostR);
-
-  const gantryRailX = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.018, 0.02), new THREE.MeshStandardMaterial({ color: 0x5c6f84 }));
-  gantryRailX.position.set(0.03, 0.175, -0.18);
-  scene.add(gantryRailX);
-
-  const carriageX = new THREE.Group();
-  carriageX.position.set(-0.12, 0.175, -0.18);
-  carriageX.add(new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.028, 0.035), gripMat));
-  scene.add(carriageX);
-  regNode("gripper_x", carriageX);
-
-  const carriageY = new THREE.Group();
-  const yArm = new THREE.Mesh(new THREE.BoxGeometry(0.024, 0.02, 0.24), gripMat);
-  yArm.position.set(0, 0, 0.10);
-  carriageY.add(yArm);
-  carriageX.add(carriageY);
-  regNode("gripper_y", carriageY);
-
-  const quillZ = new THREE.Group();
-  quillZ.position.set(0, 0.01, 0.12);
-  const zRod = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, 0.11, 14), gripMat);
-  zRod.position.y = -0.055;
-  quillZ.add(zRod);
-  carriageY.add(quillZ);
-  regNode("gripper_z", quillZ);
-
-  // 6. Pneumatic Press
-  const pressMat = regSub("press", new THREE.MeshStandardMaterial({ color: 0xf2a900, roughness: 0.45 }));
-  const pressArch = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.16, 0.02), new THREE.MeshStandardMaterial({ color: 0x2a343d }));
-  pressArch.position.set(0.10, 0.08, 0.10);
-  scene.add(pressArch);
-  const pressRam = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.022, 0.07, 16), pressMat);
-  pressRam.position.set(0.10, 0.115, 0.03);
-  scene.add(pressRam);
-  regNode("valve_press", pressRam);
-
-  // 7. Camera / Vision Station
-  const visMat = regSub("vision", new THREE.MeshStandardMaterial({ color: 0x2fb26b, transparent: true, opacity: 0.65 }), false);
-  const glassBed = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.008, 0.075), visMat);
-  glassBed.position.set(0.23, 0.006, 0.03);
-  scene.add(glassBed);
-
-  const ledMaterial = new THREE.MeshStandardMaterial({ color: 0x556677, emissive: 0x000000 });
-  const ledRing = new THREE.Mesh(new THREE.TorusGeometry(0.03, 0.006, 10, 24), ledMaterial);
-  ledRing.rotation.x = Math.PI / 2;
-  ledRing.position.set(0.23, 0.13, 0.03);
-  scene.add(ledRing);
-
-  // 8. Diverter & Bins
-  const divMat = regSub("diverter", new THREE.MeshStandardMaterial({ color: 0x7c8d9e, roughness: 0.4 }));
-  const divPivot = new THREE.Group();
-  divPivot.position.set(0.285, 0.025, 0.03);
-  const paddle = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.022, 0.008), divMat);
-  paddle.position.set(0.03, 0, 0);
-  divPivot.add(paddle);
-  scene.add(divPivot);
-  regNode("valve_diverter", divPivot);
-
-  const acceptBin = new THREE.Mesh(
-    new THREE.BoxGeometry(0.07, 0.03, 0.08),
-    new THREE.MeshStandardMaterial({ color: 0x1e5c3a, roughness: 0.6 })
-  );
-  acceptBin.position.set(0.32, 0.015, 0.14);
-  const rejectBin = new THREE.Mesh(
-    new THREE.BoxGeometry(0.07, 0.03, 0.08),
-    new THREE.MeshStandardMaterial({ color: 0x6e2023, roughness: 0.6 })
-  );
-  rejectBin.position.set(0.32, 0.015, -0.10);
-  scene.add(acceptBin, rejectBin);
-
-  return { nodes, subsystems, movingMats, ledMaterial };
-}
+// Version tag: bump it when the CAD file changes, so a browser never keeps an old copy.
+const URDF_URL = "/model/janatics/janatics.urdf?v=4";
+const ACTIVE_EMISSIVE = 0x1d4f88;
 
 export const ThreeTwin: React.FC<ThreeTwinProps> = ({
   pose,
@@ -232,10 +93,9 @@ export const ThreeTwin: React.FC<ThreeTwinProps> = ({
   const poseRef = useRef(pose);
   const configRef = useRef(config);
   const unhomedRef = useRef(unhomed);
-  const labelElsRef = useRef<Record<string, HTMLDivElement | null>>({});
   const kickRef = useRef<() => void>(() => {});
   const poseSigRef = useRef<string>("");
-  const [fallbackActive, setFallbackActive] = useState(false);
+  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
 
   poseRef.current = pose;
   configRef.current = config;
@@ -251,8 +111,8 @@ export const ThreeTwin: React.FC<ThreeTwinProps> = ({
     const width = container.clientWidth || 640;
     const height = container.clientHeight || 420;
 
-    const camera = new THREE.PerspectiveCamera(44, width / height, 0.05, 10);
-    camera.position.set(0.0, 0.72, 0.68);
+    const camera = new THREE.PerspectiveCamera(42, width / height, 0.02, 20);
+    camera.position.set(0.55, 0.55, 0.75);
 
     const softGl = isSoftwareWebGL();
     const renderer = new THREE.WebGLRenderer({
@@ -267,89 +127,189 @@ export const ThreeTwin: React.FC<ThreeTwinProps> = ({
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.dampingFactor = 0.08;
-    controls.target.set(0, 0.05, 0.0);
+    controls.target.set(0.2, 0.12, 0.1);
 
-    const hemi = new THREE.HemisphereLight(0xeef4fa, 0x2a3440, 1.0);
-    const keyLight = new THREE.DirectionalLight(0xffffff, 1.25);
+    const hemi = new THREE.HemisphereLight(0xeef4fa, 0x2a3440, 1.15);
+    const keyLight = new THREE.DirectionalLight(0xffffff, 1.35);
     keyLight.position.set(0.6, 1.2, 0.8);
-    const fillLight = new THREE.DirectionalLight(0xa8c8ea, 0.45);
+    const fillLight = new THREE.DirectionalLight(0xa8c8ea, 0.5);
     fillLight.position.set(-0.7, 0.6, -0.6);
     scene.add(hemi, keyLight, fillLight);
 
-    const { nodes, subsystems, movingMats, ledMaterial } = buildProceduralCell(scene);
+    let disposed = false;
+    const linkMaterials: Record<string, THREE.MeshStandardMaterial[]> = {};
+    let joints: Record<string, any> = {};
+    let pressJoint: any = null;
+    let grid: THREE.GridHelper | null = null;
+    let robotRef: THREE.Object3D | null = null;
+    let framed = false;
+    let userMoved = false;
 
-    const glbUrl = configRef.current?.twin?.glb_url;
-    const glbStatus = configRef.current?.twin?.glb_file_status || "";
-    if (glbUrl && !glbStatus.startsWith("TBD_")) {
-      fetch(glbUrl, { method: "HEAD" })
-        .then((res) => {
-          const ct = res.headers.get("content-type") || "";
-          if (!res.ok || ct.includes("text/html")) return;
-          const loader = new GLTFLoader();
-          loader.load(
-            glbUrl,
-            (gltf) => {
-              scene.clear();
-              scene.add(hemi, keyLight, fillLight);
-              scene.add(gltf.scene);
-              const cfg = configRef.current;
-              if (cfg) {
-                Object.entries(cfg.twin.nodes).forEach(([axis, b]) => {
-                  const found = gltf.scene.getObjectByName(b.glb_node) || gltf.scene.getObjectByName(axis);
-                  if (found) {
-                    nodes[axis] = { obj: found, basePos: found.position.clone(), baseRot: found.rotation.clone() };
-                  }
-                });
-                Object.entries(cfg.twin.actuators).forEach(([out, b]) => {
-                  const found = gltf.scene.getObjectByName(b.glb_node) || gltf.scene.getObjectByName(out);
-                  if (found) {
-                    nodes[out] = { obj: found, basePos: found.position.clone(), baseRot: found.rotation.clone() };
-                  }
-                });
-              }
-              onModelSourceChange?.("glb");
-              kickRef.current();
-            },
-            undefined,
-            () => onModelSourceChange?.("placeholder")
-          );
-        })
-        .catch(() => onModelSourceChange?.("placeholder"));
-    }
+    // The URDF arrives before its STL meshes finish loading, so frame the camera
+    // only once the model has real size, and retry from the render loop.
+    // Fit the camera to the box of the model, not to its bounding sphere, so the
+    // model fills the whole view and no empty space is left at the sides.
+    const frameModel = () => {
+      if (framed || !robotRef) return;
+      const box = new THREE.Box3().setFromObject(robotRef);
+      const size = box.getSize(new THREE.Vector3());
+      // The cell is ~0.7 m across; smaller means the STL files are still loading.
+      if (Math.max(size.x, size.z) < 0.25) return;
+
+      const center = box.getCenter(new THREE.Vector3());
+      const maxDim = Math.max(size.x, size.y, size.z);
+
+      // Look across the long side of the cell, so the long axis runs left to right
+      // on the screen and fills the width of the view.
+      const dir =
+        size.x >= size.z
+          ? new THREE.Vector3(0.25, 0.52, 0.95).normalize()
+          : new THREE.Vector3(0.95, 0.52, 0.25).normalize();
+      const forward = dir.clone().negate();
+      const right = new THREE.Vector3().crossVectors(forward, new THREE.Vector3(0, 1, 0)).normalize();
+      const up = new THREE.Vector3().crossVectors(right, forward).normalize();
+
+      const tanV = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
+      const tanH = tanV * Math.max(0.4, camera.aspect);
+
+      // Smallest distance that keeps the 8 corners of the box inside the view.
+      let dist = 0;
+      const corner = new THREE.Vector3();
+      for (let i = 0; i < 8; i += 1) {
+        corner.set(
+          (i & 1 ? box.max.x : box.min.x) - center.x,
+          (i & 2 ? box.max.y : box.min.y) - center.y,
+          (i & 4 ? box.max.z : box.min.z) - center.z
+        );
+        const along = corner.dot(forward);
+        dist = Math.max(
+          dist,
+          Math.abs(corner.dot(right)) / tanH - along,
+          Math.abs(corner.dot(up)) / tanV - along
+        );
+      }
+      dist = Math.max(dist, maxDim * 0.5) * 0.94;
+
+      controls.target.copy(center);
+      camera.position.copy(center).addScaledVector(dir, dist);
+      camera.near = Math.max(0.01, dist * 0.01);
+      camera.far = dist * 12;
+      camera.updateProjectionMatrix();
+      controls.update();
+
+      if (!grid) {
+        grid = new THREE.GridHelper(maxDim * 2.1, 24, 0x4b5c70, 0x2c3642);
+        scene.add(grid);
+      }
+      // Keep the grid clear of the machine base: 40 mm below its lowest point.
+      grid.position.set(center.x, box.min.y - 0.04, center.z);
+      framed = true;
+      kickRef.current();
+    };
+
+    // Re-frame once every mesh is in, so the camera never locks onto a partial model.
+    const manager = new THREE.LoadingManager();
+    manager.onLoad = () => {
+      framed = false;
+      kickRef.current();
+    };
+
+    const loader = new URDFLoader(manager);
+    loader.load(
+      URDF_URL,
+      (robot) => {
+        if (disposed) return;
+        // URDF is Z-up, three.js is Y-up
+        robot.rotation.x = -Math.PI / 2;
+
+        robot.traverse((obj: THREE.Object3D) => {
+          const mesh = obj as THREE.Mesh;
+          if (!mesh.isMesh) return;
+          const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+          mats.forEach((m) => {
+            const std = m as THREE.MeshStandardMaterial;
+            if (!("color" in std)) return;
+            std.metalness = 0.35;
+            std.roughness = 0.55;
+            std.side = THREE.DoubleSide;
+            std.transparent = true;
+          });
+          // remember the materials of every URDF link for the highlight
+          let node: THREE.Object3D | null = mesh;
+          let linkName = "";
+          while (node) {
+            if (node.name && node.name in LINK_SUBSYSTEM) {
+              linkName = node.name;
+              break;
+            }
+            node = node.parent;
+          }
+          if (linkName) {
+            if (!linkMaterials[linkName]) linkMaterials[linkName] = [];
+            linkMaterials[linkName].push(...(mats as THREE.MeshStandardMaterial[]));
+          }
+        });
+
+        scene.add(robot);
+        robotRef = robot as unknown as THREE.Object3D;
+        frameModel();
+
+        joints = (robot as any).joints || {};
+        pressJoint = joints[PRESS_JOINT.joint] ?? null;
+        setStatus("ready");
+        onModelSourceChange?.("urdf");
+        kickRef.current();
+      },
+      undefined,
+      () => {
+        if (disposed) return;
+        setStatus("error");
+        onModelSourceChange?.("placeholder");
+      }
+    );
 
     const smoothAxes: Record<string, number> = {};
-    const smoothActuators: Record<string, number> = {};
-    const labelCache: Record<string, string> = {};
-    const projVec = new THREE.Vector3();
-    let lastTime = performance.now();
-    let lastRenderTs = 0;
-    let rafId = 0;
+    let smoothPress = 0;
     let inAnimate = false;
     let dirty = true;
+    let frameTries = 0;
+    let rafId = 0;
+    let lastTime = performance.now();
+    let lastRenderTs = 0;
 
     const kickRender = () => {
       dirty = true;
       if (inAnimate || rafId !== 0) return;
       lastTime = performance.now();
-      try {
-        rafId = requestAnimationFrame(animate);
-      } catch {
-        setFallbackActive(true);
-      }
+      rafId = requestAnimationFrame(animate);
     };
     kickRef.current = kickRender;
     controls.addEventListener("change", kickRender);
 
+    controls.addEventListener("start", () => {
+      userMoved = true;
+    });
+
     const ro = new ResizeObserver(() => {
-      if (!container) return;
       const w = Math.max(100, container.clientWidth);
       const h = Math.max(100, container.clientHeight);
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
+      // Re-frame on a big size change unless the operator already moved the camera
+      if (!userMoved) framed = false;
       kickRender();
     });
     ro.observe(container);
+
+    const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+
+    const setJoint = (name: string, value: number, lo: number, hi: number) => {
+      const j = joints[name];
+      if (!j) return;
+      const v = clamp(value, Math.min(lo, hi), Math.max(lo, hi));
+      if (Math.abs((j.jointValue ?? j.angle ?? 0) - v) > 1e-5) j.setJointValue(v);
+    };
 
     const animate = (now: number) => {
       rafId = 0;
@@ -359,92 +319,92 @@ export const ThreeTwin: React.FC<ThreeTwinProps> = ({
         lastTime = now;
         const alpha = 1 - Math.exp(-16 * dt);
 
-      const cur = poseRef.current;
-      const cfg = configRef.current;
-      const isUnhomed = unhomedRef.current;
-      let stillAnimating = false;
+        const cur = poseRef.current;
+        const cfg = configRef.current;
+        const isUnhomed = unhomedRef.current;
+        let stillAnimating = false;
 
-      // Ghost moving assemblies when position unverified (unhomed)
-      const ghostOpacity = isUnhomed ? 0.38 : 1.0;
-      movingMats.forEach((m) => {
-        if (m.opacity !== ghostOpacity) m.opacity = ghostOpacity;
-      });
-
-      Object.entries(cur.axes).forEach(([axName, targetVal]) => {
-        const prev = smoothAxes[axName] ?? targetVal;
-        const diff = targetVal - prev;
-        const val = Math.abs(diff) < 1e-4 ? targetVal : prev + diff * alpha;
-        if (val !== targetVal) stillAnimating = true;
-        smoothAxes[axName] = val;
-
-        const nodeRef = nodes[axName];
-        if (!nodeRef) return;
-        const binding = cfg?.twin.nodes[axName];
-        const scale = binding?.scale ?? 0.001;
-        const dir = binding?.direction ?? [1, 0, 0];
-
-        if (binding?.motion === "rotary") {
-          nodeRef.obj.rotation.set(
-            nodeRef.baseRot.x + dir[0] * val * scale,
-            nodeRef.baseRot.y + dir[1] * val * scale,
-            nodeRef.baseRot.z + dir[2] * val * scale
-          );
-        } else {
-          nodeRef.obj.position.set(
-            nodeRef.basePos.x + dir[0] * val * scale,
-            nodeRef.basePos.y + dir[1] * val * scale,
-            nodeRef.basePos.z + dir[2] * val * scale
-          );
+        if (!framed) {
+          frameModel();
+          // The STL meshes arrive after the URDF, so the first box can be empty.
+          // Keep the loop alive until the model has a real size.
+          if (!framed && frameTries < 600) {
+            frameTries += 1;
+            dirty = true;
+          }
         }
-      });
 
-      Object.entries(ACTUATOR_DEFAULTS).forEach(([outName, def]) => {
-        const rawOut = cur.outputs[outName];
-        let targetNorm = 0;
-        if (typeof rawOut === "boolean") targetNorm = rawOut ? 1 : 0;
-        else if (typeof rawOut === "number") targetNorm = rawOut > 45 ? 1 : 0;
-
-        const travelTime = cfg?.outputs[outName]?.travel_time_s ?? 0.3;
-        const step = travelTime > 0 ? dt / travelTime : 1;
-        const prev = Math.min(1, Math.max(0, smoothActuators[outName] ?? 0));
-        const next = Math.min(
-          1,
-          Math.max(0, prev < targetNorm ? Math.min(targetNorm, prev + step) : Math.max(targetNorm, prev - step))
-        );
-        if (next !== targetNorm) stillAnimating = true;
-        smoothActuators[outName] = next;
-
-        const nodeRef = nodes[outName];
-        if (!nodeRef) return;
-        const b = cfg?.twin.actuators[outName];
-        const dist = (b?.travel_distance ?? def.travel) * next;
-        const dir = b?.direction ?? def.dir;
-        const isRotary = b ? b.motion === "rotary" : Boolean(def.rotary);
-
-        if (isRotary) {
-          nodeRef.obj.rotation.set(
-            nodeRef.baseRot.x + dir[0] * dist,
-            nodeRef.baseRot.y + dir[1] * dist,
-            nodeRef.baseRot.z + dir[2] * dist
-          );
-        } else {
-          nodeRef.obj.position.set(
-            nodeRef.basePos.x + dir[0] * dist,
-            nodeRef.basePos.y + dir[1] * dist,
-            nodeRef.basePos.z + dir[2] * dist
-          );
-        }
-      });
-
-      Object.entries(subsystems).forEach(([sub, mats]) => {
-        const activeHex = cur.activeSubsystem === sub ? 0x1d4f88 : 0x000000;
-        mats.forEach((m) => {
-          if (m.emissive.getHex() !== activeHex) m.emissive.setHex(activeHex);
+        // Landscape of the real model: ghost the moving links while unverified
+        const ghostOpacity = isUnhomed ? 0.45 : 1.0;
+        Object.values(linkMaterials).forEach((mats) => {
+          mats.forEach((m) => {
+            if (m.opacity !== ghostOpacity) m.opacity = ghostOpacity;
+            // keep the solid model in the opaque pass, or double-sided faces show through
+            const wantTransparent = ghostOpacity < 1;
+            if (m.transparent !== wantTransparent) m.transparent = wantTransparent;
+          });
         });
-      });
-      const ledOn = Boolean(cur.outputs.inspection_led);
-      ledMaterial.emissive.setHex(ledOn ? 0xd0efff : 0x000000);
-      ledMaterial.color.setHex(ledOn ? 0xffffff : 0x556677);
+
+        LINEAR_MAP.forEach((m) => {
+          const target = cur.axes[m.axis];
+          if (target === undefined) return;
+          const prev = smoothAxes[m.axis] ?? target;
+          const diff = target - prev;
+          const val = Math.abs(diff) < 1e-4 ? target : prev + diff * alpha;
+          if (val !== target) stillAnimating = true;
+          smoothAxes[m.axis] = val;
+
+          const travel = cfg?.axes?.[m.axis]?.max_travel || m.fallbackTravel;
+          const t = clamp(val / Math.max(1, travel), 0, 1);
+          m.joints.forEach((j) => setJoint(j, m.j1 * t, Math.min(0, m.j1), Math.max(0, m.j1)));
+        });
+
+        ROTARY_MAP.forEach((m) => {
+          const raw = cur.axes[m.axis] ?? (m.axis === "servo_ball_gate" ? Number(cur.outputs[m.axis] ?? 0) : 0);
+          const target = raw;
+          const prev = smoothAxes[m.axis] ?? target;
+          const diff = target - prev;
+          const val = Math.abs(diff) < 0.5 ? target : prev + diff * alpha;
+          if (Math.abs(val - target) > 0.01) stillAnimating = true;
+          smoothAxes[m.axis] = val;
+
+          const t = clamp(val / m.degMax, 0, 1);
+          const rad = ((m.degMax * t) * Math.PI) / 180;
+          setJoint(m.joint, rad, 0, Math.PI);
+        });
+
+        // Pulley: the pick head turns the same angle the other way, so the gripper
+        // keeps facing down through the whole 180 degree swing.
+        const armRad = ((smoothAxes["pick_place_arm"] ?? 0) * Math.PI) / 180;
+        setJoint(PULLEY_JOINT, -armRad, -Math.PI, 0);
+
+        // Accept / Reject cylinders: each has its own output now
+        const acceptPush = Boolean(cur.outputs.valve_accept_push);
+        const rejectPush = Boolean(cur.outputs.valve_reject_push);
+        setJoint(DIVERTER_JOINTS.pass, acceptPush ? DIVERTER_JOINTS.push : DIVERTER_JOINTS.home, 0, 0.075);
+        setJoint(DIVERTER_JOINTS.fail, rejectPush ? DIVERTER_JOINTS.push : DIVERTER_JOINTS.home, 0, 0.075);
+
+        if (pressJoint) {
+          const targetPress = cur.outputs.valve_press ? 1 : 0;
+          const step = dt / 0.3;
+          smoothPress =
+            smoothPress < targetPress
+              ? Math.min(targetPress, smoothPress + step)
+              : Math.max(targetPress, smoothPress - step);
+          if (smoothPress !== targetPress) stillAnimating = true;
+          const v = PRESS_JOINT.up + (PRESS_JOINT.down - PRESS_JOINT.up) * smoothPress;
+          setJoint(PRESS_JOINT.joint, v, PRESS_JOINT.up, PRESS_JOINT.down);
+        }
+
+        // Light the station that is running
+        Object.entries(linkMaterials).forEach(([link, mats]) => {
+          const subs = LINK_SUBSYSTEM[link] || [];
+          const active = subs.includes(cur.activeSubsystem);
+          const hex = active ? ACTIVE_EMISSIVE : 0x000000;
+          mats.forEach((m) => {
+            if (m.emissive && m.emissive.getHex() !== hex) m.emissive.setHex(hex);
+          });
+        });
 
         const controlsMoved = controls.update();
         if (softGl && now - lastRenderTs < 48 && (stillAnimating || controlsMoved || dirty)) {
@@ -455,29 +415,7 @@ export const ThreeTwin: React.FC<ThreeTwinProps> = ({
           dirty = false;
           lastRenderTs = now;
           renderer.render(scene, camera);
-
-          const cw = container.clientWidth || 1;
-          const ch = container.clientHeight || 1;
-          STATION_ANCHORS.forEach((st) => {
-            const el = labelElsRef.current[st.sub];
-            if (!el) return;
-            projVec.set(st.world[0], st.world[1], st.world[2]).project(camera);
-            const nextState =
-              projVec.z > 1
-                ? "H"
-                : `${Math.round(((projVec.x + 1) / 2) * cw)},${Math.round(((-projVec.y + 1) / 2) * ch)}`;
-            if (labelCache[st.sub] === nextState) return;
-            labelCache[st.sub] = nextState;
-            if (nextState === "H") {
-              el.style.opacity = "0";
-            } else {
-              el.style.opacity = "1";
-              const [px, py] = nextState.split(",");
-              el.style.transform = `translate(-50%, -100%) translate(${px}px, ${py}px)`;
-            }
-          });
         }
-
         if (dirty || stillAnimating || controlsMoved) {
           rafId = requestAnimationFrame(animate);
         }
@@ -489,10 +427,15 @@ export const ThreeTwin: React.FC<ThreeTwinProps> = ({
     kickRender();
 
     return () => {
+      disposed = true;
       cancelAnimationFrame(rafId);
       controls.removeEventListener("change", kickRender);
       ro.disconnect();
       controls.dispose();
+      if (grid) {
+        grid.geometry.dispose();
+        (grid.material as THREE.Material).dispose();
+      }
       scene.traverse((obj) => {
         const mesh = obj as THREE.Mesh;
         mesh.geometry?.dispose();
@@ -510,45 +453,33 @@ export const ThreeTwin: React.FC<ThreeTwinProps> = ({
     const outKey = Object.entries(pose.outputs)
       .map(([k, v]) => `${k}:${v}`)
       .join(",");
-    const sig = `${pose.activeSubsystem}|${unhomed}|${axKey}|${outKey}|${Boolean(config)}`;
+    const sig = `${pose.activeSubsystem}|${unhomed}|${axKey}|${outKey}`;
     if (sig === poseSigRef.current) return;
     poseSigRef.current = sig;
     kickRef.current();
-  }, [pose, config, unhomed]);
+  }, [pose, unhomed]);
 
   return (
     <div style={{ position: "relative", width: "100%", height: "100%", overflow: "hidden" }}>
       <div ref={containerRef} style={{ width: "100%", height: "100%" }} />
-
-      {/* Flat station labels anchored to 3D station nodes (section 5.1) */}
-      {!fallbackActive &&
-        STATION_ANCHORS.map((st) => {
-          const isAct = pose.activeSubsystem === st.sub || (st.sub === "ball_feed" && pose.activeSubsystem === "distancer");
-          return (
-            <div
-              key={st.sub}
-              ref={(el) => {
-                labelElsRef.current[st.sub] = el;
-              }}
-              style={{
-                position: "absolute",
-                top: 0,
-                left: 0,
-                pointerEvents: "none",
-                padding: "2px 6px",
-                borderRadius: "2px",
-                background: isAct ? "var(--info-bg)" : "rgba(16, 20, 25, 0.85)",
-                border: isAct ? "2px solid var(--info)" : "1px solid var(--border-strong)",
-                color: isAct ? "#ffffff" : "var(--text-1)",
-                fontSize: "12px",
-                fontWeight: isAct ? 700 : 600,
-                whiteSpace: "nowrap",
-              }}
-            >
-              {st.label}
-            </div>
-          );
-        })}
+      {status !== "ready" && (
+        <div
+          style={{
+            position: "absolute",
+            inset: 0,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            color: status === "error" ? "var(--alarm)" : "var(--text-1)",
+            fontSize: "14px",
+            pointerEvents: "none",
+          }}
+        >
+          {status === "error"
+            ? "CAD model could not be loaded (/model/janatics/janatics.urdf)"
+            : "Loading CAD model…"}
+        </div>
+      )}
     </div>
   );
 };
