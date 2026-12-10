@@ -1,13 +1,13 @@
 # JANATICS UNO Q — HMI, ESP32-CAM vision and Mega stepper control
 
-The Arduino UNO Q (`swarmiji`, Debian 13, 192.168.0.105) runs the **JANATICS
+The Arduino UNO Q (`swarmiji`, Debian 13, 192.168.0.104) runs the **JANATICS
 bearing-cell HMI** (the Antigravity project in the parent folder `E:\JANATICS`),
 does the **vision inspection** on frames coming from the **ESP32-CAM over Wi-Fi**,
 and sends **motion commands over USB serial to an Arduino Mega 2560**, which owns
-the six stepper drivers.
+the seven stepper drivers.
 
 ```
-Browser ──http://192.168.0.105:8000──► HMI (FastAPI + React, MODE=real)
+Browser ──http://192.168.0.104:8000──► HMI (FastAPI + React, MODE=real)
                                          │
       ESP32-CAM ──MJPEG/Wi-Fi──►  vision pipeline (7 balls + spacer crown)
                                          │
@@ -18,9 +18,9 @@ Browser ──http://192.168.0.105:8000──► HMI (FastAPI + React, MODE=real
                                          │ USB serial 115200, line protocol
                                          ▼
                            Arduino Mega 2560 (firmware/mega6)
-                                         │ STEP/DIR ×6 (+ common ENABLE)
+                                         │ STEP/DIR ×7 (+ common ENABLE)
                                          ▼
-                                 six stepper drivers ──► motors X Y Z A B C
+                           seven stepper drivers ──► motors X Y Z A B C U
 ```
 
 The UNO Q's own STM32U585 step engine (`firmware/unoq6`) is still flashed and is
@@ -109,19 +109,23 @@ calibrate them with the real part under the lens.
 
 ## Motion: UNO Q → Mega
 
-`firmware/mega6/mega6.ino` is a **non-blocking** six-axis step engine: `loop()`
+`firmware/mega6/mega6.ino` is a **non-blocking** seven-axis step engine (plus 8 valve outputs and a servo): `loop()`
 paces STEP pulses from `micros()`, so status polls are answered *during* a move.
 The bridge (`bridge/unoq_motion_bridge.py`) exposes GRBL to the HMI and forwards
 motion as short ASCII lines:
 
 | Request | Reply | Meaning |
 |---|---|---|
-| `MV x y z a b c f` | `ok` / `busy` / `err` | absolute step targets + fastest axis steps/s |
-| `?` | `ST I x y z a b c` / `ST M ...` | idle / moving + step counters |
+| `MV x y z a b c u f [acc]` | `ok` / `busy` / `err` | absolute step targets + fastest axis steps/s |
+| `?` | `ST I\|M\|H x y z a b c u Pn:` | idle / moving / homing + step counters + limit pins |
 | `Z` | `ok` / `busy` | zero counters |
-| `X` | `ok` | abort motion (feeds back to GRBL `!`, `M410`, `M112`) |
+| `X` | `ok` | abort motion or homing (feeds back to GRBL `!`, `M410`, `M112`) |
 | `E1` / `E0` | `ok` | driver enable / disable |
-| `L` | `LK x,y,z` | limit switches (A1–A3), unused while `LIMITS_WIRED=false` |
+| `S <0..7> <0\|1>` | `ok` / `err` | valve / MOSFET output (GRBL `M42`) |
+| `SV <0..180>` | `ok` / `err` | servo angle (GRBL `M280`) |
+| `H [mask]` | `ok` | home on the limit switches, or zero counters if none are wired (GRBL `$H`) |
+| `L` | `LK x,y,z,a,b,c,u` | limit switches, all off while `LIMIT_WIRED_MASK=0` |
+| `V` | `VER mega6 2.0 ...` | firmware version and output/limit count |
 
 Backends: `--mcu auto` (Mega only if the port answers the `?`/`ST` handshake,
 else the UNO Q MCU - an unrelated `ttyACM` device is never grabbed),
@@ -136,10 +140,17 @@ else the UNO Q MCU - an unrelated `ttyACM` device is never grabbed),
 | X | D2 | D3 | | A | D8 | D9 |
 | Y | D4 | D5 | | B | D10 | D11 |
 | Z | D6 | D7 | | C | D12 | D13 |
+| U | A4 | A5 | | | | |
 
 * Common driver enable: **A0** (active LOW, enabled at boot).
-* Optional limit switches X/Y/Z: **A1/A2/A3** (`LIMITS_WIRED = false` until fitted).
-* `STEP_PULSE_US = 3`, `MAX_RATE = 8000` steps/s, trapezoidal interval ramp.
+* Valve / MOSFET outputs 0..7: **D22 … D29**, all LOW at boot. They map to
+  `outputs` in `machine.yaml` (`pin_tag: MEGA_OUT_D..`): 0 inner shift,
+  1 gripper jaw, 2 press, 3 diverter, 4 accept push, 5 reject push, 6 vision LED.
+* 7-ball servo gate: **D44** (15° closed, 95° open).
+* Limit switches X Y Z A B C U: **D30 … D36** (active LOW, pull-up). Off while
+  `LIMIT_WIRED_MASK = 0`.
+* `STEP_PULSE_US = 3`, `MAX_RATE = 8000` steps/s, ramp length from the
+  acceleration (`rate² / 2a` steps). Wiring and the bench test: `firmware/README.md`.
 * **Common ground** between Mega, drivers and their supplies. USB serial also
   ties the Mega's ground to the UNO Q — feed the Mega from its own USB/VIN.
 
@@ -158,7 +169,7 @@ confirms the Mega took over from the fallback engine.
 
 ## HMI axis mapping (machine.yaml)
 
-`controllers.marlin.enabled: false` — no Marlin board; all six axes are one GRBL
+`controllers.marlin.enabled: false` — no Marlin board; all seven axes are one GRBL
 controller (`socket://127.0.0.1:8890`).
 
 | HMI axis | slot | Units | Default steps/unit | Travel |
@@ -166,19 +177,20 @@ controller (`socket://127.0.0.1:8890`).
 | `transfer_x` | X | mm | 80 | 0–620 |
 | `dispenser_arm` | Y | deg | 80 | 0–360 |
 | `ball_distancer` | Z | deg | 80 | 0–360 |
-| `gripper_x` | A | mm | 80 | 0–300 |
-| `gripper_y` | B | mm | 80 | 0–250 |
-| `gripper_z` | C | mm | 400 | 0–120 |
+| `gripper_y` | A | mm | 80 | 0–250 |
+| `gripper_z` | B | mm | 400 | 0–120 |
+| `pick_place_arm` | C | deg | 80 | 0–180 |
+| `rail_2_x` | U | mm | 80 | 0–300 |
 
 Set the real numbers in `backend/config/machine.yaml` **and** pass the same
-`--steps-per-unit X,Y,Z,A,B,C` to the bridge (`STEPS_PER_UNIT` in `start.sh`), so
-`$$` (`$100`..`$105`) and the HMI agree.
+`--steps-per-unit X,Y,Z,A,B,C,U` to the bridge (`STEPS_PER_UNIT` in `start.sh`), so
+`$$` (`$100`..`$106`) and the HMI agree.
 
 ## How to operate
 
 ```bash
-ssh arduino@192.168.0.105          # or ADB from the PC
-curl http://192.168.0.105:8000/health
+ssh arduino@192.168.0.104          # or ADB from the PC
+curl http://192.168.0.104:8000/health
 /bin/bash /home/arduino/janatics/start.sh
 tail -f /home/arduino/janatics/logs/bridge.log
 ```
@@ -222,7 +234,7 @@ python3 bridge/bench_test.py --port 8901
 * Live board, `--mcu auto` with no Mega: log shows
   `(UNO Q MCU (router; no Mega on USB serial))`; HMI home + jog ±5 still work,
   `/health` `{"ok":true,"mode":"real","state":"IDLE"}`.
-* HMI reachable from the PC at `http://192.168.0.105:8000`.
+* HMI reachable from the PC at `http://192.168.0.104:8000`.
 
 ## Not verified / open points
 

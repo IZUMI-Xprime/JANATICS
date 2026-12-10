@@ -82,12 +82,18 @@ adb_ shell 'id -nG | tr " " "\n" | grep -qx arduino-router \
 echo "== compile sketches"
 # Mega 2560 (drives the stepper drivers over USB serial). It needs the AVR core;
 # the Mega itself is flashed separately with deploy/flash-mega.sh.
+# mega6 includes Servo.h, so the Servo library must be installed too (a fresh
+# board has only the UNO Q libraries). Best effort: it needs the library index.
 adb_ shell 'arduino-cli core install arduino:avr >/dev/null 2>&1 || true; \
+    arduino-cli lib install Servo >/dev/null 2>&1 || true; \
     arduino-cli compile --fqbn arduino:avr:mega /home/arduino/janatics/firmware/mega6'
 
 # The upload runs ON the board over the internal SWD link; a network -p makes
 # arduino-cli ask for the board login password.
-adb_ shell 'arduino-cli lib install Arduino_RouterBridge >/dev/null 2>&1 || true; \
+# unoq6 2.1 needs the provide_safe API: upgrade an older library, install it
+# when it is missing. The upgrade is best effort (needs the library index).
+adb_ shell '(arduino-cli lib upgrade Arduino_RouterBridge \
+      || arduino-cli lib install Arduino_RouterBridge) >/dev/null 2>&1 || true; \
     cd /home/arduino/janatics/firmware/unoq6 && \
     arduino-cli compile --fqbn arduino:zephyr:unoq . && \
     arduino-cli upload --fqbn arduino:zephyr:unoq .'

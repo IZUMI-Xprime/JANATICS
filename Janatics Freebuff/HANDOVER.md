@@ -8,7 +8,7 @@ Companion docs: `README.md` (architecture + user-facing reference) and the code 
 ## 1. TL;DR — where things stand
 
 The bearing-cell HMI, the vision pipeline and a GRBL-over-TCP motion bridge are
-**deployed and running on the UNO Q** at `http://192.168.0.105:8000`. The board
+**deployed and running on the UNO Q** at `http://192.168.0.104:8000`. The board
 boots them by itself from cron and needs no PC to operate.
 
 Motion currently goes to the **UNO Q's own STM32 step engine** (fallback), because
@@ -24,7 +24,7 @@ against simulators (`bridge/fake_mega.py` and the UNO Q MCU self-test).
 ## 2. What the system is
 
 ```
-Browser ──http://192.168.0.105:8000──► HMI (FastAPI + React, MODE=real)
+Browser ──http://192.168.0.104:8000──► HMI (FastAPI + React, MODE=real)
                                          │
       ESP32-CAM ──MJPEG/Wi-Fi──►  vision pipeline (7 balls + spacer crown)
                                          │
@@ -35,9 +35,9 @@ Browser ──http://192.168.0.105:8000──► HMI (FastAPI + React, MODE=real
                                          │ USB serial 115200, ASCII line protocol
                                          ▼
                            Arduino Mega 2560 (firmware/mega6)   ← not connected yet
-                                         │ STEP/DIR ×6 (+ common ENABLE)
+                                         │ STEP/DIR ×7 (+ common ENABLE)
                                          ▼
-                                 six stepper drivers ──► motors X Y Z A B C
+                           seven stepper drivers ──► motors X Y Z A B C U
 ```
 
 `--mcu auto` only takes the Mega if the port answers the `?`/`ST` handshake;
@@ -72,7 +72,7 @@ before you refactor.
 | `bridge/bench_test.py` | 206 lines — GRBL protocol tests, no hardware |
 | `bridge/mcu_selftest.py` | 56 lines — UNO Q MCU RPC self-test |
 | `firmware/mega6/mega6.ino` | 276 lines — non-blocking 6-axis step engine (Mega 2560) |
-| `firmware/unoq6/unoq6.ino` | 209 lines — same engine for the UNO Q's STM32U585 |
+| `firmware/unoq6/unoq6.ino` | same engine for the UNO Q's STM32U585 (2.1: non-blocking, `provide_safe`, mask homing) |
 | `deploy/install-on-unoq.sh` | PC-side provisioning (adb) |
 | `deploy/start-on-unoq.sh` | installed as `/home/arduino/janatics/start.sh` |
 | `deploy/flash-mega.sh` | compile + upload `mega6` from the board |
@@ -80,13 +80,24 @@ before you refactor.
 
 `.freebuff/` is agent tooling state, not part of the application.
 
+### Real 3D view (URDF)
+
+| Item | Where |
+|---|---|
+| ROS 2 source package | `Janatics Freebuff/urdf/janatics_description/` (from `Urdf.zip`: xacro, meshes, launch, gazebo) |
+| Web model | `E:\JANATICS\frontend\public\model\janatics\janatics.urdf` + `meshes/*.stl` |
+| Served at | `/model/janatics/...` — the existing `/model` static mount in `backend/main.py`, no backend change |
+| Loaded by | `frontend/src/twin/ThreeTwin.tsx` with `urdf-loader`; the joint/axis map is the table at the top of that file |
+
+The URDF is generated from `janatics.xacro` with inertial/collision blocks dropped and mesh paths made relative. `base_link.stl` is 15 MB, so `frontend/dist` is ~20 MB and the first model load on the board is slow over Wi-Fi.
+
 ---
 
 ## 4. Board state
 
 | | |
 |---|---|
-| Host | Arduino UNO Q, Debian 13, hostname `swarmiji`, `192.168.0.105` |
+| Host | Arduino UNO Q, Debian 13, hostname `swarmiji`, `192.168.0.104` |
 | User | `arduino` (password known to the owner; not stored in this repo) |
 | adb | `C:\Users\Admin\AppData\Local\Arduino15\packages\arduino\tools\adb\32.0.0\adb.exe`, serial `2410937309` |
 | App root | `/home/arduino/janatics` (`bridge/ firmware/ deploy/ backend/ recipes/ bearing_vision/ frontend/dist/ start.sh logs/`) |
@@ -173,20 +184,30 @@ answered *during* a move. Line protocol:
 
 | Request | Reply | Meaning |
 |---|---|---|
-| `MV x y z a b c f` | `ok` / `busy` / `err` | absolute step targets + fastest axis steps/s |
-| `?` | `ST I ...` / `ST M ...` | idle / moving + step counters |
+| `MV x y z a b c u f [acc]` | `ok` / `busy` / `err` | absolute step targets + fastest axis steps/s |
+| `?` | `ST I\|M\|H ... Pn:` | idle / moving / homing + step counters + limit pins |
 | `Z` | `ok` / `busy` | zero counters |
-| `X` | `ok` | abort motion |
+| `X` | `ok` | abort motion or homing |
 | `E1` / `E0` | `ok` | driver enable / disable |
-| `L` | `LK x,y,z` | limit switches (A1–A3), unused while `LIMITS_WIRED=false` |
+| `S <0..7> <0\|1>` | `ok` / `err` | valve / MOSFET output (GRBL `M42`) |
+| `SV <0..180>` | `ok` / `err` | servo angle (GRBL `M280`) |
+| `H [mask]` | `ok` | home on the limit switches, or zero counters if none are wired (GRBL `$H`) |
+| `L` | `LK x,y,z,a,b,c,u` | limit switches, off while `LIMIT_WIRED_MASK = 0` |
+| `V` | `VER mega6 2.0 ...` | firmware version |
 
-Wiring: X D2/D3, Y D4/D5, Z D6/D7, A D8/D9, B D10/D11, C D12/D13, common ENABLE
-A0 (active LOW), limits A1–A3. `STEP_PULSE_US = 3`, `MAX_RATE = 8000` steps/s.
+Wiring: X D2/D3, Y D4/D5, Z D6/D7, A D8/D9, B D10/D11, C D12/D13, U A4/A5,
+common ENABLE A0 (active LOW). Valve outputs 0..7 on D22–D29 (all LOW at boot,
+`pin_tag: MEGA_OUT_D..` in `machine.yaml`), servo D44, limits X…U on D30–D36.
+`STEP_PULSE_US = 3`, `MAX_RATE = 8000` steps/s, ramp from `rate² / 2a` steps.
+Full wiring table and bench test: `firmware/README.md`.
 
 ### `firmware/unoq6/unoq6.ino` (STM32U585, `arduino:zephyr:unoq`) — flashed
 
 Same engine, exposed over the Arduino Router Bridge (MessagePack-RPC) instead of
 serial. The bridge calls `mv_steps` / `status` / `zero` through the router socket.
+Version 2.1 registers every method with `Bridge.provide_safe`, so the callbacks
+run in `loop()` where pin writes are safe, and the step engine no longer blocks
+`loop()`. `home(mask)` now honours the mask; 2.0 homed every wired axis.
 
 Flash the Mega, once it is plugged into the UNO Q's USB port:
 
@@ -226,16 +247,17 @@ network. `mode: sim` in the file is overridden to `real` by `start.sh`.
 | `transfer_x` | X | mm | 80 | 0–620 |
 | `dispenser_arm` | Y | deg | 80 | 0–360 |
 | `ball_distancer` | Z | deg | 80 | 0–360 |
-| `gripper_x` | A | mm | 80 | 0–300 |
-| `gripper_y` | B | mm | 80 | 0–250 |
-| `gripper_z` | C | mm | 400 | 0–120 |
+| `gripper_y` | A | mm | 80 | 0–250 |
+| `gripper_z` | B | mm | 400 | 0–120 |
+| `pick_place_arm` | C | deg | 80 | 0–180 |
+| `rail_2_x` | U | mm | 80 | 0–300 |
 
-`controllers.marlin.enabled: false` — there is no Marlin board; all six axes are
+`controllers.marlin.enabled: false` — there is no Marlin board; all seven axes are
 the one GRBL controller at `socket://127.0.0.1:8890`. Pneumatics/servo/LED outputs
 still target that disabled controller, so they are no-ops.
 
 Keep `steps_per_mm` in the YAML and `--steps-per-unit` (`STEPS_PER_UNIT`) in sync,
-or `$$` (`$100`..`$105`) and the HMI will disagree.
+or `$$` (`$100`..`$106`) and the HMI will disagree.
 
 ---
 
@@ -273,7 +295,7 @@ this first — it is the one step no script can do without root.
 **Verified (actually run)**
 * Board and LAN checks: `:8000` and `:8890` listening; `/health` →
   `{"ok":true,"mode":"real","state":"HOMING_REQUIRED"}`; HMI 200 on the board and
-  from the PC at `http://192.168.0.105:8000`.
+  from the PC at `http://192.168.0.104:8000`.
 * `bridge/mcu_selftest.py` → `PASS` (status, limits, enable, zero).
 * GRBL over the **serial** backend against `fake_mega.py` on a pty: `$$`, absolute
   move, feed hold stopping short, resume, `M410` → `Idle`, and `G91 +1` continuing
@@ -327,7 +349,7 @@ Step-by-step version with a success check per row: **Appendix A** at the end.
   startup would have to be re-validated inside App Lab's managed runtime.
 * **`MODE=sim` in `machine.yaml` does not mean the board is simulating**;
   `start.sh` exports `MODE=real`.
-* **Nothing is under version control.** No git in `E:\JANATICS` or this folder.
+* **Nothing is under version control.** No git in `E:\JANATICS` or this folder. (Corrected 2026-12-09: `E:\JANATICS` is now a git repo pushed to `github.com/IZUMI-Xprime/JANATICS`.)
 * **The PC is only needed to deploy.** Once flashed, the board runs standalone;
   the HMI is a web page reachable from any browser on the LAN.
 
@@ -339,7 +361,7 @@ Step-by-step version with a success check per row: **Appendix A** at the end.
 # deploy / update everything from the PC (Git Bash)
 cd "E:/JANATICS/Janatics Freebuff" && ./deploy/install-on-unoq.sh
 
-# on the board (ssh arduino@192.168.0.105)
+# on the board (ssh arduino@192.168.0.104)
 /bin/bash /home/arduino/janatics/start.sh --restart
 tail -f /home/arduino/janatics/logs/bridge.log
 curl -s localhost:8000/health
@@ -384,13 +406,13 @@ curl -X POST localhost:8000/cmd/home
 
 Print this. Run the phases in order and do not continue while a success check is
 red — each phase assumes the previous one passed. Board commands are run over
-`ssh arduino@192.168.0.105` unless the row names a PC tool.
+`ssh arduino@192.168.0.104` unless the row names a PC tool.
 
 ### Pre-flight
 
 | Check | Do | Success looks like |
 |---|---|---|
-| HMI up | open `http://192.168.0.105:8000` | Overview screen loads, no red banner |
+| HMI up | open `http://192.168.0.104:8000` | Overview screen loads, no red banner |
 | Backend live | `curl -s localhost:8000/health` | `{"ok":true,"mode":"real",...}` |
 | Alarms clear | HMI → **Alarms** → Ack, then **Reset** | alarm list empty, state not `ALARM` |
 
@@ -415,7 +437,7 @@ cable, that A2 actually flashed, and that no other program holds the port.
 | B2 | select axis `transfer_x`, speed **Slow**, jog `+10` | carriage moves; HMI position changes by 10.0 |
 | B3 | jog `-10` | returns the same distance |
 | B4 | wrong direction: power off, swap that driver's DIR wire (or its entry in `DIR_PINS` in `firmware/mega6/mega6.ino`), reflash (A2), restart (A3), repeat B2 | `+10` moves in the + direction |
-| B5 | repeat B2–B4 for `dispenser_arm`, `ball_distancer`, `gripper_x`, `gripper_y`, `gripper_z` | every axis moves the commanded way |
+| B5 | repeat B2–B4 for `dispenser_arm`, `ball_distancer`, `gripper_y`, `gripper_z`, `pick_place_arm`, `rail_2_x` | every axis moves the commanded way |
 | B6 | command 100 mm on X, measure the real distance | real ≈ commanded; scale `steps_per_mm` in `backend/config/machine.yaml` **and** `STEPS_PER_UNIT` in `start.sh`, then restart |
 | B7 | `python3 -c 'import socket;s=socket.create_connection(("127.0.0.1",8890));s.sendall(b"$$\n");print(s.recv(4096).decode())'` | `$100`..`$105` equal the YAML values |
 
