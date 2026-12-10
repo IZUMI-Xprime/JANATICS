@@ -35,6 +35,11 @@ class Grbl:
         self.sock.sendall((line + "\n").encode())
         return self.read_until("ok")
 
+    def send_line_error(self, line: str) -> list[str]:
+        """Send a line that the bridge must reject and read the error reply."""
+        self.sock.sendall((line + "\n").encode())
+        return self.read_until("error", 5.0)
+
     def send_rt(self, data: bytes) -> None:
         self.sock.sendall(data)
 
@@ -152,6 +157,13 @@ def main() -> int:
         check(all("+i" not in ln for ln in settings), "no bogus '+i' keys")
         check(all(abs(float(ln.split("=")[1]) - args.spu) < 1e-6 for ln in settings),
               "settings carry configured steps/unit", settings[0])
+
+        # --- valve output (M42) and servo (M280) ---------------------------
+        check(c.send_line("M42 P4 S255")[-1] == "ok", "M42 turns output 4 on")
+        check(c.send_line("M42 P4 S0")[-1] == "ok", "M42 turns output 4 off")
+        bad = c.send_line_error("M42 P99 S255")[-1]
+        check(bad.startswith("error"), "M42 rejects an unknown output index", bad)
+        check(c.send_line("M280 P0 S95")[-1] == "ok", "M280 sets the servo angle")
 
         # --- feed hold must resync the session position --------------------
         c.send_line("G91")

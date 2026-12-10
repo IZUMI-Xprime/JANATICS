@@ -7,12 +7,17 @@
 Speaks exactly the line protocol of `firmware/mega6/mega6.ino`, so the bridge
 can be tested end to end with `--mcu serial --serial /tmp/...`:
 
-    MV x y z a b c u f -> ok | busy | err
-    ?                  -> ST I|M x y z a b c u
+    MV x y z a b c u f [acc] -> ok | busy | err
+    ?                  -> ST I|M x y z a b c u Pn:
     Z                  -> ok | busy
     X                  -> ok
     E1 / E0            -> ok
-    L                  -> LK x,y,z
+    L                  -> LK x,y,z,a,b,c,u
+    S <idx> <0|1>      -> ok | err
+    P                  -> OUT 0 1 ...
+    SV <deg>           -> ok | err
+    H [mask]           -> ok
+    V                  -> VER fake_mega 2.0 ...
 """
 
 from __future__ import annotations
@@ -26,6 +31,7 @@ import time
 import tty
 
 N_AXES = 7
+N_OUT = 8
 
 
 class Engine:
@@ -37,6 +43,8 @@ class Engine:
         self.dur = 0.0
         self.moving = False
         self.enabled = True
+        self.out = [False] * N_OUT
+        self.servo = 15
 
     def _advance(self) -> None:
         if not self.moving:
@@ -58,7 +66,7 @@ class Engine:
         self._advance()
         tag = "M" if self.moving else "I"
         body = " ".join(str(int(round(p))) for p in self.pos)
-        return f"ST {tag} {body}"
+        return f"ST {tag} {body} Pn:"
 
     def handle(self, line: str) -> str:
         if not line:
@@ -100,7 +108,36 @@ class Engine:
             self.enabled = False
             return "ok"
         if line == "L":
-            return "LK 0,0,0"
+            return "LK " + ",".join(["0"] * N_AXES)
+        if line.startswith("S ") and not line.startswith("SV"):
+            parts = line.split()
+            if len(parts) != 3:
+                return "err"
+            try:
+                idx, val = int(parts[1]), int(parts[2])
+            except ValueError:
+                return "err"
+            if not 0 <= idx < N_OUT:
+                return "err"
+            self.out[idx] = val != 0
+            return "ok"
+        if line == "P":
+            return "OUT " + " ".join("1" if v else "0" for v in self.out)
+        if line.startswith("SV"):
+            try:
+                self.servo = max(0, min(180, int(line[2:].strip())))
+            except ValueError:
+                return "err"
+            return "ok"
+        if line == "H" or line.startswith("H "):
+            # no switches here: soft home, like the Mega with LIMIT_WIRED_MASK 0
+            if self.moving:
+                return "busy"
+            self.pos = [0.0] * N_AXES
+            self.target = [0] * N_AXES
+            return "ok"
+        if line == "V":
+            return f"VER fake_mega 2.0 axes={N_AXES} out={N_OUT} limits=0x00"
         return "err"
 
 

@@ -16,13 +16,16 @@ stepper engine, which is one of:
 `?` -> `ST` handshake, and falls back to the UNO Q MCU engine otherwise.
 
 Supported GRBL subset
-    $H          home            -> zero step counters (no limit switches wired)
+    $H          home            -> home on the limit switches, or zero the
+                                   step counters when no switch is wired
     $X          unlock alarm
     $$ / $I / $G / $#           settings / info dumps
     G90 G91 G92 G4              absolute / relative / offsets / dwell
     G0 G1 X.. Y.. Z.. A.. B.. C.. U.. F..   linear move (F in units/min)
+    M42 P<idx> S<0|255>         valve / MOSFET output on the MCU
+    M280 P<idx> S<deg>          servo angle (7-ball gate)
     M400 M410 M112 M5           wait / quickstop / e-stop / laser off
-    ?           status -> <Idle|MPos:x,y,z,a,b,c,u|FS:0,0>
+    ?           status -> <Idle|MPos:x,y,z,a,b,c,u|FS:0,0|Pn:X>
     !  ~  ^X    hold / resume / soft reset
 
 Run mock (no MCU, for bench testing the HMI):
@@ -58,11 +61,14 @@ class Mcu:
     """Minimal interface the GRBL layer needs from the microcontroller."""
 
     def move(self, steps: list[int], rate_steps_s: int) -> str: ...
-    def status(self) -> tuple[bool, list[int]]: ...
+    def status(self) -> tuple[str, list[int], str]: ...
     def zero(self) -> None: ...
     def stop(self) -> None: ...
     def enable(self, on: bool) -> None: ...
-    def limits(self) -> tuple[bool, bool, bool]: ...
+    def limits(self) -> tuple[bool, ...]: ...
+    def output(self, index: int, on: bool) -> None: ...
+    def servo(self, degrees: int) -> None: ...
+    def home(self, mask: int) -> None: ...
 
 
 class RouterMcu(Mcu):
@@ -85,13 +91,16 @@ class RouterMcu(Mcu):
     def move(self, steps: list[int], rate_steps_s: int) -> str:
         return str(self._call("mv_steps", *steps, int(rate_steps_s), 0))
 
-    def status(self) -> tuple[bool, list[int]]:
+    def status(self) -> tuple[str, list[int], str]:
         raw = str(self._call("status")).strip()
-        moving = raw.startswith("MOVING")
-        body = raw.split(" ", 1)[1] if " " in raw else ",".join(["0"] * N_AXES)
-        pos = [int(float(v)) for v in body.split(",")][:N_AXES]
+        state = "H" if raw.startswith("HOMING") else ("M" if raw.startswith("MOVING") else "I")
+        rest = raw.split(" ", 1)[1] if " " in raw else ""
+        pins = ""
+        if "Pn:" in rest:
+            rest, pins = rest.split("Pn:", 1)
+        pos = [int(float(v)) for v in rest.strip().split(",") if v.strip()][:N_AXES]
         pos += [0] * (N_AXES - len(pos))
-        return moving, pos
+        return state, pos, pins.strip()
 
     def zero(self) -> None:
         self._call("zero")
@@ -102,11 +111,25 @@ class RouterMcu(Mcu):
     def enable(self, on: bool) -> None:
         self._call("enable", bool(on))
 
-    def limits(self) -> tuple[bool, bool, bool]:
+    def limits(self) -> tuple[bool, ...]:
         raw = str(self._call("limits"))
         bits = [v.strip() == "1" for v in raw.split(",")]
-        bits += [False] * (3 - len(bits))
-        return bits[0], bits[1], bits[2]
+        bits += [False] * (N_AXES - len(bits))
+        return tuple(bits[:N_AXES])
+
+    def output(self, index: int, on: bool) -> None:
+        reply = str(self._call("set_output", int(index), bool(on)))
+        if not reply.startswith("ok"):
+            raise McuOffline(f"output {index} rejected: {reply}")
+
+    def servo(self, degrees: int) -> None:
+        # The UNO Q MCU engine has no servo pin; the Mega drives the gate.
+        log.warning("servo %s deg ignored: no servo on the UNO Q MCU", degrees)
+
+    def home(self, mask: int) -> None:
+        reply = str(self._call("home", int(mask)))
+        if not reply.startswith("ok"):
+            raise McuOffline(f"home rejected: {reply}")
 
 
 class McuOffline(RuntimeError):
@@ -117,12 +140,17 @@ class SerialMcu(Mcu):
     """Talks to the Arduino Mega sketch (`firmware/mega6`) over USB serial.
 
     Line protocol, one reply per request (115200 8N1):
-        MV x y z a b c f   absolute step targets + steps/s  -> ok | busy | err
-        ?                  -> ST I|M x y z a b c
+        MV x y z a b c u f [acc]  absolute step targets -> ok | busy | err
+        ?                  -> ST I|M|H x y z a b c u Pn:...
         Z                  -> ok | busy
         X                  -> ok
         E1 / E0            -> ok
-        L                  -> LK x,y,z
+        L                  -> LK x,y,z,a,b,c,u
+        S <idx> <0|1>      -> ok | err      (valve / MOSFET output)
+        P                  -> OUT 0 1 ...
+        SV <deg>           -> ok | err      (servo)
+        H [mask]           -> ok            (home on limit switches)
+        V                  -> VER mega6 2.0 ...
     """
 
     # Opening the port drops DTR, so the Mega reboots into its bootloader.
@@ -251,13 +279,17 @@ class SerialMcu(Mcu):
             return "busy"
         return "ok" if reply.startswith("ok") else "err"
 
-    def status(self) -> tuple[bool, list[int]]:
+    def status(self) -> tuple[str, list[int], str]:
         reply = self._query("?")
         parts = reply.split()
         if len(parts) < 2 + N_AXES or parts[0] != "ST":
             raise McuOffline(f"unexpected status reply: {reply!r}")
         pos = [int(float(v)) for v in parts[2 : 2 + N_AXES]]
-        return parts[1] == "M", pos
+        pins = ""
+        for token in parts[2 + N_AXES :]:
+            if token.startswith("Pn:"):
+                pins = token[3:]
+        return parts[1], pos, pins
 
     def zero(self) -> None:
         if self._query("Z") == "busy":
@@ -269,12 +301,27 @@ class SerialMcu(Mcu):
     def enable(self, on: bool) -> None:
         self._query("E1" if on else "E0")
 
-    def limits(self) -> tuple[bool, bool, bool]:
+    def limits(self) -> tuple[bool, ...]:
         reply = self._query("L")
-        body = reply[3:] if reply.startswith("LK") else "0,0,0"
-        bits = [v.strip() == "1" for v in body.split(",")]
-        bits += [False] * (3 - len(bits))
-        return bits[0], bits[1], bits[2]
+        body = reply[3:] if reply.startswith("LK") else ""
+        bits = [v.strip() == "1" for v in body.split() if v.strip()]
+        bits += [False] * (N_AXES - len(bits))
+        return tuple(bits[:N_AXES])
+
+    def output(self, index: int, on: bool) -> None:
+        reply = self._query(f"S {int(index)} {1 if on else 0}")
+        if not reply.startswith("ok"):
+            raise McuOffline(f"output {index} rejected: {reply}")
+
+    def servo(self, degrees: int) -> None:
+        reply = self._query(f"SV {int(degrees)}")
+        if not reply.startswith("ok"):
+            raise McuOffline(f"servo rejected: {reply}")
+
+    def home(self, mask: int = 127) -> None:
+        reply = self._query(f"H {int(mask)}")
+        if not reply.startswith("ok"):
+            raise McuOffline(f"home rejected: {reply}")
 
 
 class MockMcu(Mcu):
@@ -288,6 +335,11 @@ class MockMcu(Mcu):
         self._t0 = 0.0
         self._dur = 0.0
         self._moving = False
+        self._homing = False
+        self._enabled = True
+        self._pins: dict[int, bool] = {}
+        self._outputs: dict[int, bool] = {i: False for i in range(8)}
+        self._servo = 15
 
     def move(self, steps: list[int], rate_steps_s: int) -> str:
         with self._lock:
@@ -312,10 +364,12 @@ class MockMcu(Mcu):
             self._moving = False
             self._pos = [float(t) for t in self._target]
 
-    def status(self) -> tuple[bool, list[int]]:
+    def status(self) -> tuple[str, list[int], str]:
         with self._lock:
             self._advance_locked()
-            return self._moving, [int(round(p)) for p in self._pos]
+            state = "M" if self._moving else ("H" if self._homing else "I")
+            pins = "".join(AXIS_LETTERS[i] for i in range(N_AXES) if self._pins.get(i))
+            return state, [int(round(p)) for p in self._pos], pins
 
     def zero(self) -> None:
         with self._lock:
@@ -327,13 +381,32 @@ class MockMcu(Mcu):
         with self._lock:
             self._advance_locked()  # freeze at the physical stop point
             self._moving = False
+            self._homing = False
             self._pos = [float(int(round(p))) for p in self._pos]
 
     def enable(self, on: bool) -> None:
-        pass
+        self._enabled = bool(on)
 
-    def limits(self) -> tuple[bool, bool, bool]:
-        return False, False, False
+    def limits(self) -> tuple[bool, ...]:
+        return tuple(bool(self._pins.get(i)) for i in range(N_AXES))
+
+    def output(self, index: int, on: bool) -> None:
+        if not 0 <= int(index) < 8:
+            raise McuOffline(f"output {index} out of range 0..7")
+        with self._lock:
+            self._outputs[int(index)] = bool(on)
+
+    def servo(self, degrees: int) -> None:
+        with self._lock:
+            self._servo = max(0, min(180, int(degrees)))
+
+    def home(self, mask: int = 127) -> None:
+        """Mock has no switches: a soft zero of the counters, like the Mega."""
+        with self._lock:
+            if self._moving:
+                return
+            self._pos = [0.0] * N_AXES
+            self._target = [0] * N_AXES
 
 
 # --------------------------------------------------------------------------
@@ -354,6 +427,7 @@ class GrblSession:
         self.mcu = mcu
         self.spu = steps_per_unit
         self.max_rate = max_rate
+        self.pins = ""
         self._last_mcu_err_ts = 0.0
 
     async def _call(self, fn, *args):
@@ -367,14 +441,15 @@ class GrblSession:
         the last commanded position wrong. Re-reading the counters keeps
         relative (G91) moves and G92 offsets anchored to the real machine.
         """
-        _moving, steps = await self._call(self.mcu.status)
+        _state, steps, pins = await self._call(self.mcu.status)
+        self.pins = pins
         st.positions = [s / u for s, u in zip(steps, self.spu)]
         return list(st.positions)
 
     # -- status ---------------------------------------------------------
     async def status_line(self, st: ClientState) -> str:
         try:
-            moving, steps = await self._call(self.mcu.status)
+            mcu_state, steps, pins = await self._call(self.mcu.status)
         except Exception as exc:  # noqa: BLE001 - engine unreachable: report Alarm
             now = time.time()
             if now - self._last_mcu_err_ts > 10.0:
@@ -382,10 +457,17 @@ class GrblSession:
                 log.warning("stepper engine unreachable: %s", exc)
             coords = ",".join(f"{p:.3f}" for p in st.positions)
             return f"<Alarm|MPos:{coords}|FS:0,0>"
-        self_state = "Alarm" if st.alarm else ("Hold" if st.hold else ("Run" if moving else "Idle"))
+        self.pins = pins
+        if st.alarm:
+            self_state = "Alarm"
+        elif st.hold:
+            self_state = "Hold"
+        else:
+            self_state = {"M": "Run", "H": "Home", "I": "Idle"}.get(mcu_state, "Idle")
         pos = [s / u for s, u in zip(steps, self.spu)]
         coords = ",".join(f"{p:.3f}" for p in pos)
-        return f"<{self_state}|MPos:{coords}|FS:0,0>"
+        pins_field = f"|Pn:{pins}" if pins else "|Pn:"
+        return f"<{self_state}|MPos:{coords}|FS:0,0{pins_field}>"
 
     # -- commands -------------------------------------------------------
     async def handle(self, line: str, st: ClientState) -> list[str]:
@@ -418,6 +500,14 @@ class GrblSession:
                 await self._set_offsets(words, st)
             elif code in ("G4", "G04"):
                 await asyncio.sleep(self._value(words, "P") / 1000.0)
+            elif code in ("M42",):
+                msg = await self._output(words)
+                if msg:
+                    out.append(msg)
+            elif code in ("M280",):
+                msg = await self._servo(words)
+                if msg:
+                    out.append(msg)
             elif code in ("M400", "M04", "M4", "M03", "M3", "M05", "M5"):
                 if code in ("M400",):
                     await self._wait_idle()
@@ -429,14 +519,20 @@ class GrblSession:
                 st.hold = False
             else:
                 return ["error:20"]
-        out.append("ok")
+        # GRBL answers a line with either ok or error:n, never both.
+        if not any(msg.startswith("error") for msg in out):
+            out.append("ok")
         return out
 
     async def _system(self, line: str, st: ClientState) -> list[str]:
         cmd = line.split()[0]
         if cmd == "$H":
-            await self._call(self.mcu.zero)
-            st.positions = [0.0] * N_AXES
+            # The engine homes on the limit switches when they are wired and
+            # zeroes the counters otherwise.  Homing runs in the MCU loop, so
+            # wait for the machine to settle before reporting ok.
+            await self._call(self.mcu.home, 127)
+            await self._wait_idle()
+            await self.resync(st)
             st.alarm = False
             st.hold = False
             return ["ok"]
@@ -499,8 +595,9 @@ class GrblSession:
         st.hold = False
         # A short move can finish before we answer; the counters are then
         # authoritative (and reveal any clamp/abort inside the MCU).
-        moving, steps_now = await self._call(self.mcu.status)
-        if not moving:
+        mcu_state, steps_now, pins_now = await self._call(self.mcu.status)
+        self.pins = pins_now
+        if mcu_state == "I":
             st.positions = [s / u for s, u in zip(steps_now, self.spu)]
         log.info(
             "move %s  feed=%.1f/min  %d steps @ %d steps/s",
@@ -519,10 +616,37 @@ class GrblSession:
                 except ValueError:
                     continue
 
+    async def _output(self, words: list[str]) -> str:
+        """GRBL M42 P<index> S<0|255>: valve or MOSFET output on the MCU."""
+        index = self._value(words, "P", -1.0)
+        if index < 0:
+            return "error:20"
+        value = self._value(words, "S", 0.0)
+        try:
+            await self._call(self.mcu.output, int(index), value >= 128.0)
+        except Exception as exc:  # noqa: BLE001 - engine rejected the output
+            log.warning("output %s failed: %s", index, exc)
+            return "error:20"
+        log.info("output %d -> %s", int(index), value >= 128.0)
+        return ""
+
+    async def _servo(self, words: list[str]) -> str:
+        """GRBL M280 P<index> S<degrees>: servo angle, clamped to 0..180."""
+        angle = int(round(self._value(words, "S", self._value(words, "P", 0.0))))
+        angle = max(0, min(180, angle))
+        try:
+            await self._call(self.mcu.servo, angle)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("servo %s deg failed: %s", angle, exc)
+            return "error:20"
+        log.info("servo -> %d deg", angle)
+        return ""
+
     async def _wait_idle(self) -> None:
-        for _ in range(600):
-            moving, _steps = await self._call(self.mcu.status)
-            if not moving:
+        for _ in range(900):
+            mcu_state, _steps, pins = await self._call(self.mcu.status)
+            self.pins = pins
+            if mcu_state == "I":
                 return
             await asyncio.sleep(0.05)
 

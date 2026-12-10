@@ -29,13 +29,15 @@ Tablet Browser (Kiosk) <-- Wi-Fi (Local Router) --> UNO Q (Debian Linux, FastAPI
 ### 2.2 Commands & Parsing
 | Purpose | G-code | Response / Parsing Rule |
 | :--- | :--- | :--- |
+| Valve / MOSFET via Mega | `M42 P<idx> S<0|255>` | Output index 0..7 of the Mega, see `firmware/README.md` |
+| Servo via Mega | `M280 P<idx> S<angle>` | Clamped `0..180°` |
 | Homing | `G28` or `G28 X E` | Wait for `ok`; handle `echo:busy: processing` without timing out |
 | Absolute / Relative | `G90` / `G91` | Sent before `G1` moves |
 | Linear / Rotary Move | `G1 X120.0 F3000` | Physical axis letters mapped from logical axes in `machine.yaml` |
 | Wait Planner Idle | `M400` | Blocks until all buffered moves complete |
 | Position Query | `M114` | Parses `X:.. Y:.. Z:.. E:..` **before `Count`** (ignores raw step counts) |
 | Endstops | `M119` | Parses `<name>: open \| TRIGGERED` into boolean dict |
-| Digital / MOSFET / Valve | `M42 P<pin> S<0\|255>` | Pin index configured in `machine.yaml` (`TBD_` until wired) |
+| Digital / MOSFET / Valve | `M42 P<idx> S<0\|255>` | Mega output index from `machine.yaml` (`MEGA_OUT_D..`) |
 | Servo Gate | `M280 P<idx> S<angle>` | Clamped `0..180°`; used for 7-ball servo gate |
 | Quickstop / Hold | `M410` | Aborts planned moves cleanly; marks axes unverified if mid-move |
 | Emergency Stop | `M112` | Kills firmware immediately; requires `M999` / reconnect after fault cleared |
@@ -47,7 +49,22 @@ Tablet Browser (Kiosk) <-- Wi-Fi (Local Router) --> UNO Q (Debian Linux, FastAPI
 
 ---
 
-## 3. Arduino Mega + GRBL Driver (`backend/drivers/grbl.py`)
+## 3. Stepper Engine (`firmware/mega6`) and GRBL Driver (`backend/drivers/grbl.py`)
+
+### 3.0 Firmware line protocol
+The Mega runs `firmware/mega6/mega6.ino` (see `firmware/README.md` for the wiring and the bench test). The bridge (`bridge/unoq_motion_bridge.py`) converts GRBL lines into these short commands:
+
+| Line | Meaning |
+| :--- | :--- |
+| `MV x y z a b c u f [acc]` | absolute step targets, steps/s, optional steps/s² |
+| `?` | `ST I\|M\|H … Pn:` status, idle / moving / homing, limit pins |
+| `S <0..7> <0\|1>` | valve or MOSFET output (GRBL `M42`) |
+| `P` | eight output states |
+| `SV <0..180>` | servo angle (GRBL `M280`) |
+| `H [mask]` | home on the limit switches, or zero the counters if none are wired |
+| `L` | seven limit states |
+| `Z` / `X` / `E1` / `E0` / `V` | zero / abort / enable / disable / version |
+
 
 ### 3.1 Dual Channel (Queued Lines vs Real-Time Bytes)
 - **Queued G-code / `$` lines** (`$H`, `$X`, `G0/G1`, `$$`): strictly one line at a time, waiting for `ok` or `error:n`.
@@ -58,8 +75,8 @@ Tablet Browser (Kiosk) <-- Wi-Fi (Local Router) --> UNO Q (Debian Linux, FastAPI
   - `0x18` (`Ctrl-X`) — Soft reset
 
 ### 3.2 Tolerant Mega-GRBL Parser Assumptions
-Arduino Mega GRBL forks (such as `grbl-Mega-5X` or `grbl-Mega` 6-driver builds) vary slightly from upstream 328p GRBL 1.1:
-1. **Axis count:** `MPos:` / `WPos:` may report 3, 4, 5, or 6 comma-separated coordinates. The parser maps index `0..5` to `(X, Y, Z, A, B, C)` dynamically without failing on extra or fewer fields.
+Arduino Mega GRBL forks (such as `grbl-Mega-5X` or `grbl-Mega` 7-driver builds) vary slightly from upstream 328p GRBL 1.1:
+1. **Axis count:** `MPos:` / `WPos:` may report 3 to 7 comma-separated coordinates. The parser maps index `0..6` to `(X, Y, Z, A, B, C, U)` dynamically without failing on extra or fewer fields.
 2. **Delimiter tolerance:** Accepts standard `|`-delimited GRBL 1.1 reports (`<Idle|MPos:0,0,0|FS:0,0>`) as well as legacy comma-delimited formats.
 3. **Coordinate fallback:** Uses `MPos:` directly when present; if only `WPos:` is reported, computes `MPos = WPos + WCO` using the latest `WCO:` offset.
 4. **State normalization:** Surfaces `Idle`, `Run`, `Hold`, `Alarm`, `Door`, `Home`, `Jog`, `Check`, `Sleep`.

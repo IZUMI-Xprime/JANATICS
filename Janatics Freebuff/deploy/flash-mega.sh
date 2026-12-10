@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Compile and flash firmware/mega6 to the Arduino Mega 2560 that is wired to the
-# six stepper drivers and plugged into the UNO Q's USB port.
+# seven stepper drivers and plugged into the UNO Q's USB port.
 #
 #   /bin/bash /home/arduino/janatics/deploy/flash-mega.sh [PORT]
 #

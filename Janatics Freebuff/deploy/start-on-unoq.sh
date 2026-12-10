@@ -7,8 +7,9 @@
 #   start.sh --restart   stop both, then start them on the current code
 #
 # Services are detected by listening port, not by process name. A PID file is
-# only trusted while that process still runs from this tree, so a stale file
-# after a reboot cannot make us kill an unrelated process with a reused PID.
+# only trusted while that process still runs a command from this tree, so a
+# stale file after a reboot cannot make us kill an unrelated process with a
+# reused PID.
 set -u
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -28,7 +29,10 @@ kill_pidfile() {
   pid="$(cat "$1" 2>/dev/null || true)"
   rm -f "$1"
   [ -n "$pid" ] || return 0
-  [ "$(readlink "/proc/$pid/cwd" 2>/dev/null)" = "$ROOT" ] || return 0
+  # Trust the pid only while its command line names this tree. The cwd is not
+  # used: a service started over adb keeps the adb cwd, and a reused pid from
+  # another program cannot carry our path in its argv.
+  tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qF -- "$ROOT" || return 0
   kill "$pid" 2>/dev/null || return 0
   for _ in 1 2 3; do
     kill -0 "$pid" 2>/dev/null || return 0
