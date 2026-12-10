@@ -321,14 +321,3 @@ steps:
   wait: move_complete
   timeout: 7.0
   on_timeout: alarm
-- id: 30
-  name: aaaa
-  subsystem: transfer
-  action: move
-  params:
-    axis: transfer_x
-    to: 300
-    feed: 1680
-  wait: move_complete
-  timeout: 5.0
-  on_timeout: halt

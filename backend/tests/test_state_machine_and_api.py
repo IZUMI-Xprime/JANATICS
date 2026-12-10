@@ -111,7 +111,7 @@ def _make_isolated_env(tmp_path: Path) -> tuple[Path, Path]:
     return cfg_path, recipes_dir
 
 
-def test_default_recipe_19_steps_and_program_crud(tmp_path: Path) -> None:
+def test_default_recipe_29_steps_and_program_crud(tmp_path: Path) -> None:
     cfg_path, recipes_dir = _make_isolated_env(tmp_path)
     app = create_app(config_path=cfg_path, recipes_dir=recipes_dir, sim_speed_multiplier=5.0)
     with TestClient(app) as client:
@@ -119,9 +119,56 @@ def test_default_recipe_19_steps_and_program_crud(tmp_path: Path) -> None:
         r = client.get("/recipes/default")
         assert r.status_code == 200
         data = r.json()
-        assert len(data["steps"]) == 19
+        assert len(data["steps"]) == 29
         assert data["ball_count"] == 7
         assert all(s["action"] != "wait_input" for s in data["steps"])
+
+        # Line order: rings, balls, spacer, crown press, arm 180, rail 2, vision, push
+        actions = [s["action"] for s in data["steps"]]
+        actions_all = [s["action"] for s in data["steps"]]
+        assert actions_all[actions_all.index("vision_inspect") + 1] == "divert"
+        arm_step = next(s for s in data["steps"] if s["params"].get("axis") == "pick_place_arm")
+        rail2_park = next(
+            s for s in data["steps"]
+            if s["params"].get("axis") == "rail_2_x" and s["params"].get("to") == 300
+        )
+        rail2_run = next(
+            s for s in data["steps"]
+            if s["params"].get("axis") == "rail_2_x" and s["params"].get("to") == 0
+        )
+        shuttle_to_arm = next(
+            s for s in data["steps"]
+            if s["params"].get("axis") == "transfer_x" and s["params"].get("to") == 620
+        )
+        assert arm_step["params"]["to"] == 180
+        # rail 2 waits at the far end, the shuttle comes to the arm, then the arm drops the part
+        assert rail2_park["id"] == 4
+        assert rail2_park["id"] < shuttle_to_arm["id"] < arm_step["id"] < rail2_run["id"]
+        # Both sorting pistons start retracted, before any rail motion
+        retract = [
+            s for s in data["steps"]
+            if s["action"] == "valve"
+            and s["params"].get("output") in ("valve_accept_push", "valve_reject_push")
+        ]
+        assert [s["params"]["output"] for s in retract] == ["valve_accept_push", "valve_reject_push"]
+        assert all(s["params"]["state"] is False for s in retract)
+        assert all(s["id"] < rail2_park["id"] for s in retract)
+        # The second rail stops at the vision station before the piston push
+        vision_idx = actions_all.index("vision_inspect")
+        assert data["steps"][vision_idx - 2]["params"].get("axis") == "rail_2_x"
+        assert data["steps"][vision_idx - 1]["action"] == "delay"
+        assert data["steps"][vision_idx - 1]["subsystem"] == "transfer"
+        divert = next(s for s in data["steps"] if s["action"] == "divert")["params"]
+        assert divert["pass_output"] == "valve_accept_push"
+        assert divert["fail_output"] == "valve_reject_push"
+        assert [s["params"].get("output") for s in data["steps"] if s["action"] == "valve"] == [
+            "valve_accept_push",
+            "valve_reject_push",
+            "valve_inner_shift",
+            "gripper_jaw",
+            "gripper_jaw",
+            "valve_press",
+        ]
 
         # Add a new program
         c = client.post(
@@ -247,7 +294,7 @@ def test_unplug_controller_alarm_ack_jog_goto_and_estop(tmp_path: Path) -> None:
         goto = client.post("/manual/jog", json={"axis": "transfer_x", "target": 110.0})
         assert goto.status_code == 200
         assert abs(goto.json()["pos"] - 110.0) < 0.05
-        jog7 = client.post("/manual/jog", json={"axis": "axis_7", "delta": 15.0})
+        jog7 = client.post("/manual/jog", json={"axis": "pick_place_arm", "delta": 15.0})
         assert jog7.status_code == 200
         assert abs(jog7.json()["pos"] - 15.0) < 0.05
         assert client.post("/manual/jog", json={"axis": "transfer_x", "delta": 9999.0}).status_code == 400
