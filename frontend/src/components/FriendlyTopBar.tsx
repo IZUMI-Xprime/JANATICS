@@ -4,7 +4,7 @@ import { IconBell } from "./Icons";
 
 /**
  * Friendly header: brand, plain-word connection state, alerts and unlock.
- * The classic top bar is kept in ui-v1 and in the ?ui=classic view.
+ * The classic top bar is kept in App.tsx and shows in the ?ui=classic view.
  */
 export const FriendlyTopBar: React.FC = () => {
   const { telemetry, wsConnected, role, requestEngineerUnlock, lockOperator, setScreen } = useHmi();

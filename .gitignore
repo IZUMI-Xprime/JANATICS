@@ -14,3 +14,7 @@ frontend/dist/
 # runtime output
 *.log
 logs/
+
+# CAD source archive (meshes are committed under frontend/public/model/janatics)
+Janatics Freebuff/Urdf.zip
+frontend/ui-v1/

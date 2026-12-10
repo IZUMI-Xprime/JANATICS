@@ -27,6 +27,11 @@ The UNO Q's own STM32U585 step engine (`firmware/unoq6`) is still flashed and is
 used automatically as a **fallback** when no Mega is plugged in, so the HMI keeps
 working while the Mega is being wired (`--mcu auto`).
 
+**State on 2026-12-10:** HMI and bridge run on the board. No Mega, motors,
+drivers, limit switches or camera are fitted yet, so motion, homing and vision
+are proven only against simulators. Full detail, bring-up order and the
+verification log are in `HANDOVER.md`. Source: `github.com/IZUMI-Xprime/JANATICS`.
+
 ## What is installed on the board
 
 | Path | Content |
@@ -143,9 +148,9 @@ else the UNO Q MCU - an unrelated `ttyACM` device is never grabbed),
 | U | A4 | A5 | | | | |
 
 * Common driver enable: **A0** (active LOW, enabled at boot).
-* Valve / MOSFET outputs 0..7: **D22 … D29**, all LOW at boot. They map to
-  `outputs` in `machine.yaml` (`pin_tag: MEGA_OUT_D..`): 0 inner shift,
-  1 gripper jaw, 2 press, 3 diverter, 4 accept push, 5 reject push, 6 vision LED.
+* Valve / MOSFET outputs 0..7: **D22 … D29**, all LOW at boot. The HMI uses
+  0–6 (`pin_tag: MEGA_OUT_D..` in `machine.yaml`): 0 inner shift, 1 gripper jaw,
+  2 press, 3 diverter, 4 accept push, 5 reject push, 6 vision LED. D29 is spare.
 * 7-ball servo gate: **D44** (15° closed, 95° open).
 * Limit switches X Y Z A B C U: **D30 … D36** (active LOW, pull-up). Off while
   `LIMIT_WIRED_MASK = 0`.
@@ -246,6 +251,7 @@ python3 bridge/bench_test.py --port 8901
   router and the PC, so `stream_url` is still the `TBD` placeholder and the camera
   reports ERROR. Power it, join it to the same Wi-Fi, then put its IP in the
   Vision tab; the 7-ball/crown thresholds must then be calibrated for the mount.
-* Pneumatics/servo/LED outputs still target the (disabled) Marlin controller, so
-  valve/servo actions are no-ops until an I/O board exists.
+* Valves, the vision LED and the servo gate go to the Mega over the bridge, but
+  no load has been switched yet: the outputs are proven in the firmware and the
+  bridge only, not on hardware.
 * Limit switches not fitted: `$H` zeroes counters, it does not search for switches.
